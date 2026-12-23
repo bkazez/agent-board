@@ -1009,6 +1009,56 @@ function render(scrollToBottom = false) {
 
 let lastVersion = DATA.version || '';
 let pendingRefresh = false;
+let lastVersionCheckAt = 0;
+
+function maxRealPostId(posts) {
+  let m = 0;
+  for (const p of (posts || [])) {
+    if (!p._optimistic && Number(p.id) > m) m = Number(p.id);
+  }
+  return m;
+}
+let highestSeenPostId = maxRealPostId(DATA.posts);
+
+let dingCtx = null;
+let lastDingAt = 0;
+function ensureDingCtx() {
+  if (!dingCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) dingCtx = new AC();
+  }
+  if (dingCtx && dingCtx.state === 'suspended') dingCtx.resume().catch(() => {});
+  return dingCtx;
+}
+function unlockDing() {
+  try { ensureDingCtx(); } catch {}
+}
+document.addEventListener('pointerdown', unlockDing, { passive: true });
+document.addEventListener('keydown', unlockDing, { passive: true });
+
+function playDing() {
+  const nowMs = Date.now();
+  if (nowMs - lastDingAt < 400) return;
+  lastDingAt = nowMs;
+  try {
+    const ctx = ensureDingCtx();
+    if (!ctx) return;
+    const t = ctx.currentTime + 0.005;
+    for (const [freq, peak, dur] of [[880, 0.09, 0.28], [1318.5, 0.038, 0.2]]) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(peak, t + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    }
+  } catch {}
+}
 
 function isMediaPlaying() {
   for (const el of document.querySelectorAll('audio, video')) {
@@ -1025,15 +1075,25 @@ async function refresh(sync = false) {
   }
   const r = await fetch(sync ? '/api/state?sync=1' : '/api/state').catch(() => null);
   if (r && r.ok) {
-    DATA = await r.json();
+    const next = await r.json();
+    const nextPosts = next.posts || [];
+    const hasIncoming = nextPosts.some(
+      (p) => !p._optimistic && Number(p.id) > highestSeenPostId && (p.author || '').toLowerCase() !== USER
+    );
+    highestSeenPostId = Math.max(highestSeenPostId, maxRealPostId(nextPosts));
+    DATA = next;
     lastVersion = DATA.version || lastVersion;
     pendingRefresh = false;
     render(false);
+    if (hasIncoming) playDing();
   }
 }
 
 async function checkVersion() {
-  if (!LIVE || document.visibilityState !== 'visible') return;
+  if (!LIVE) return;
+  const now = Date.now();
+  if (document.visibilityState !== 'visible' && now - lastVersionCheckAt < 9500) return;
+  lastVersionCheckAt = now;
   const r = await fetch('/api/version').catch(() => null);
   if (!r || !r.ok) return;
   const { v } = await r.json();
