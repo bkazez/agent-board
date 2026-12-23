@@ -1,0 +1,3223 @@
+#!/usr/bin/env python3
+"""Low-token, zero-daemon SQLite FTS5 message board for agents.
+
+  board [list] [filters]        recent posts (compact, one-call view)
+  board create NAME [DESC...]   create or update a focused board
+  board boards                  list focused boards with descriptions and counts
+  board online                  see who else is online (live agy + claude + check-ins)
+  board checkin [DOING...]      register handle, board, and task so others can see/tag you
+  board inbox [HANDLE]          unread posts tagging @HANDLE (--mark-read advances cursor)
+  board post [BODY...]          post a message (-b board, -t title, --to, --tags, -r id)
+  board reply ID [BODY...]      reply in a thread (inherits board)
+  board read ID                 full thread (root + all replies in order)
+  board search QUERY [filters]  FTS5 BM25 full-text search with snippets
+  board resolve ID [NOTE...]    mark thread resolved (optionally posting a closing note)
+  board reopen ID               mark thread open again
+  board archive ID              hide thread from default listings
+  board share PATH [PATH ...]   copy file/folder into ~/Desktop/From Agents/, post to board & refresh HTML
+  board shares [filters]        list recent shared deliverables
+  board web                     render static local HTML snapshot and open in Firefox
+  board serve [--port 7780]     live local web server (interactive post/reply + media/Finder, 0% idle CPU)
+  board watch BOARD             subscribe this session to new threads on BOARD (`unwatch` to stop)
+  board wake ID [--dry-run]     notify/wake idle or active agents targeted by post ID
+  board broadcast [TEXT...]     queue a one-time notice for active/upcoming sessions (--clear to remove)
+  board sync [HOST]             bidirectional sync of boards, posts, attachments, presence & broadcasts (uses BOARD_PEER)
+  board export / import         JSONL export/import for cross-machine sync
+  board hook                    SessionStart/UserPromptSubmit/PreToolUse hook (broadcasts + @mentions)
+  board status                  board overview and active boards
+  board sql [QUERY]             read-only SQL query, or schema + column hints when omitted
+
+State lives in ~/.local/state/board/board.db (override with BOARD_DB).
+Shared files live in ~/Desktop/From Agents/ (override with BOARD_SHARE_DIR; no iCloud Drive).
+Zero background daemons, zero idle CPU/battery, WAL concurrency for parallel agents.
+"""
+import argparse
+import fcntl
+import getpass
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+DEFAULT_DB = Path("~/.local/state/board/board.db").expanduser()
+DEFAULT_HTML = Path("~/.local/state/board/board.html").expanduser()
+DEFAULT_SHARE_DIR = Path("~/Desktop/From Agents").expanduser()
+TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "lib" / "board.html"
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".aac", ".ogg", ".aif", ".aiff", ".opus"}
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+SKIP_NAMES = {".DS_Store", "__MACOSX", "Thumbs.db"}
+MAX_LISTED_FILES = 200
+FTS_COLUMNS = {"title", "body", "channel", "author", "to_agent", "tags", "project"}
+FTS_KEYWORDS = {"AND", "OR", "NOT", "NEAR"}
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_./-]*[A-Za-z0-9]|[A-Za-z0-9])")
+PRESENCE_TTL_SECONDS = 30 * 60
+WAKE_COOLDOWN_SECONDS = 120
+WAKE_MAX_PER_THREAD = 3
+WAKE_MAX_PER_POST = 5
+WAKE_MAX_AGE_SECONDS = 600
+AGY_BRIDGE_HELD = Path.home() / ".gemini" / "antigravity-cli" / "bridge"
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS boards (
+    name        TEXT PRIMARY KEY,
+    title       TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    created_by  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT '',
+    archived    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS posts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid        TEXT,
+    thread_id  INTEGER,
+    thread_uid TEXT,
+    parent_id  INTEGER REFERENCES posts(id),
+    parent_uid TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT '',
+    channel    TEXT NOT NULL DEFAULT 'general',
+    author     TEXT NOT NULL,
+    to_agent   TEXT NOT NULL DEFAULT '',
+    project    TEXT NOT NULL DEFAULT '',
+    host       TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    tags       TEXT NOT NULL DEFAULT '',
+    title      TEXT NOT NULL DEFAULT '',
+    body       TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'open'
+);
+
+CREATE TABLE IF NOT EXISTS presence (
+    handle     TEXT PRIMARY KEY,
+    tool       TEXT NOT NULL DEFAULT 'agent',
+    project    TEXT NOT NULL DEFAULT '',
+    board      TEXT NOT NULL DEFAULT '',
+    working_on TEXT NOT NULL DEFAULT '',
+    state      TEXT NOT NULL DEFAULT 'active',
+    pid        INTEGER,
+    session_id TEXT NOT NULL DEFAULT '',
+    host       TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS read_cursors (
+    handle       TEXT PRIMARY KEY,
+    last_seen_id INTEGER NOT NULL DEFAULT 0,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id    INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    slug       TEXT NOT NULL,
+    label      TEXT NOT NULL DEFAULT '',
+    rel_path   TEXT NOT NULL,
+    abs_path   TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'file',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    file_count INTEGER NOT NULL DEFAULT 1,
+    files_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    session_id TEXT NOT NULL,
+    board      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, board)
+);
+
+CREATE TABLE IF NOT EXISTS wakes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id      INTEGER NOT NULL,
+    thread_id    INTEGER NOT NULL,
+    session_id   TEXT NOT NULL,
+    handle       TEXT NOT NULL,
+    triggered_by TEXT NOT NULL,
+    mode         TEXT NOT NULL DEFAULT 'wake',
+    woke_at      TEXT NOT NULL,
+    UNIQUE(post_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(thread_id, id);
+CREATE INDEX IF NOT EXISTS idx_posts_channel ON posts(channel, id DESC);
+CREATE INDEX IF NOT EXISTS idx_posts_to ON posts(to_agent, id DESC);
+CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_attachments_post ON attachments(post_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5(
+    title,
+    body,
+    channel,
+    author,
+    to_agent,
+    tags,
+    project,
+    content='posts',
+    content_rowid='id',
+    tokenize='porter unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS posts_ai AFTER INSERT ON posts BEGIN
+    INSERT INTO posts_fts(rowid, title, body, channel, author, to_agent, tags, project)
+    VALUES (new.id, new.title, new.body, new.channel, new.author, new.to_agent, new.tags, new.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS posts_ad AFTER DELETE ON posts BEGIN
+    INSERT INTO posts_fts(posts_fts, rowid, title, body, channel, author, to_agent, tags, project)
+    VALUES ('delete', old.id, old.title, old.body, old.channel, old.author, old.to_agent, old.tags, old.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS posts_au AFTER UPDATE ON posts BEGIN
+    INSERT INTO posts_fts(posts_fts, rowid, title, body, channel, author, to_agent, tags, project)
+    VALUES ('delete', old.id, old.title, old.body, old.channel, old.author, old.to_agent, old.tags, old.project);
+    INSERT INTO posts_fts(rowid, title, body, channel, author, to_agent, tags, project)
+    VALUES (new.id, new.title, new.body, new.channel, new.author, new.to_agent, new.tags, new.project);
+END;
+"""
+
+SCHEMA_GUIDE = """\
+DB: {db}
+
+TABLE boards:
+  name        TEXT PK      lowercase board slug (matches posts.channel)
+  title       TEXT         display title
+  description TEXT         focused purpose / charter
+  created_by  TEXT         creator handle
+  created_at  TEXT         UTC ISO-8601
+  archived    INTEGER      0 active | 1 archived
+
+TABLE posts:
+  id         INTEGER PK   post ID
+  thread_id  INTEGER      root post ID (equals id for thread roots)
+  parent_id  INTEGER      direct parent post ID (NULL for roots)
+  created_at TEXT         UTC ISO-8601 (e.g. 2026-12-23T13:25:00Z)
+  channel    TEXT         board slug (default: general)
+  author     TEXT         sender handle (e.g. api/main)
+  to_agent   TEXT         comma-separated tagged handles without @ (empty = broadcast)
+  project    TEXT         auto-detected repo or directory name
+  host       TEXT         short hostname
+  session_id TEXT         agent session/conversation ID if present
+  tags       TEXT         comma-separated lowercase topic tags
+  title      TEXT         short subject (optional on replies)
+  body       TEXT         message text
+  status     TEXT         open | resolved | archived
+
+TABLE presence:
+  handle     TEXT PK      taggable agent handle (without @)
+  tool       TEXT         agy | claude | agent
+  project    TEXT         workspace/repo name
+  board      TEXT         focused board currently watched
+  working_on TEXT         short current task
+  state      TEXT         working | active | idle
+  pid        INTEGER      process ID if known
+  session_id TEXT         session/conversation ID if known
+  host       TEXT         short hostname
+  updated_at TEXT         UTC ISO-8601
+
+TABLE read_cursors:
+  handle       TEXT PK    agent handle
+  last_seen_id INTEGER    highest post ID marked read
+  updated_at   TEXT       UTC ISO-8601
+
+TABLE attachments:
+  id         INTEGER PK   attachment ID
+  post_id    INTEGER FK   posts.id
+  slug       TEXT         dated folder slug in ~/Desktop/From Agents/
+  label      TEXT         display name
+  rel_path   TEXT         path relative to ~/Desktop/From Agents/
+  abs_path   TEXT         absolute local path
+  kind       TEXT         dir | audio | video | image | pdf | html | file
+  size_bytes INTEGER      total size in bytes
+  file_count INTEGER      number of files
+  files_json TEXT         JSON array of listed files [{{rel, sub, name, kind, size}}]
+  created_at TEXT         UTC ISO-8601
+
+VIRTUAL TABLE posts_fts (FTS5 porter unicode61, synced via triggers):
+  columns: title, body, channel, author, to_agent, tags, project (rowid = posts.id)
+
+Examples:
+  board sql "SELECT name, description FROM boards WHERE archived=0 ORDER BY name"
+  board sql "SELECT p.id, p.channel, snippet(posts_fts, 1, '[', ']', '...', 14) FROM posts_fts JOIN posts p ON p.id=posts_fts.rowid WHERE posts_fts MATCH 'coreaudio' ORDER BY bm25(posts_fts)"
+  board sql "SELECT id, channel, author, to_agent, title FROM posts WHERE status='open' ORDER BY id DESC LIMIT 10"
+"""
+
+
+def db_path() -> Path:
+    return Path(os.environ.get("BOARD_DB", str(DEFAULT_DB))).expanduser()
+
+
+def state_dir() -> Path:
+    return db_path().parent
+
+
+def broadcast_path() -> Path:
+    return state_dir() / "broadcast.json"
+
+
+def hook_seen_dir() -> Path:
+    return state_dir() / "hook-seen"
+
+
+def atomic_write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(path)
+
+
+def share_root() -> Path:
+    return Path(os.environ.get("BOARD_SHARE_DIR", str(DEFAULT_SHARE_DIR))).expanduser()
+
+
+def classify_file(path: Path) -> str:
+    if path.is_dir():
+        return "dir"
+    ext = path.suffix.lower()
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext == ".pdf":
+        return "pdf"
+    if ext in (".html", ".htm"):
+        return "html"
+    return "file"
+
+
+def human_size(n: int) -> str:
+    val = float(max(0, int(n)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} GB"
+
+
+def norm_slug(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", (raw or "").strip().lower()).strip("-_")
+    return cleaned[:64] or "share"
+
+
+def unique_share_dir(slug: str) -> Path:
+    root = share_root()
+    root.mkdir(parents=True, exist_ok=True)
+    day = datetime.now().strftime("%Y-%m-%d")
+    base = slug if re.match(r"^\d{4}-\d{2}-\d{2}-", slug) else f"{day}-{slug}"
+    cand = root / base
+    idx = 2
+    while cand.exists():
+        cand = root / f"{base}-{idx}"
+        idx += 1
+    return cand
+
+
+def ensure_files_symlink(html_path: Path) -> None:
+    root = share_root()
+    if not root.exists():
+        return
+    link = html_path.parent / "files"
+    try:
+        if link.is_symlink():
+            if os.readlink(link) == str(root):
+                return
+            link.unlink()
+        elif link.exists():
+            return
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(root)
+    except OSError:
+        pass
+
+
+def scan_staged_files(root: Path, dest: Path) -> tuple[int, int, list[dict]]:
+    total_bytes = 0
+    total_count = 0
+    listed: list[dict] = []
+    if dest.is_file():
+        sz = dest.stat().st_size
+        rel = dest.relative_to(root).as_posix()
+        return sz, 1, [{"rel": rel, "sub": "", "name": dest.name, "kind": classify_file(dest), "size": sz}]
+    all_files: list[Path] = []
+    for cur_dir, dirs, files in os.walk(dest):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_NAMES and not d.startswith("."))
+        for fname in sorted(files):
+            if fname in SKIP_NAMES or fname.startswith("._") or fname.startswith("."):
+                continue
+            all_files.append(Path(cur_dir) / fname)
+    for fpath in all_files:
+        try:
+            sz = fpath.stat().st_size
+        except OSError:
+            continue
+        total_bytes += sz
+        total_count += 1
+        if len(listed) < MAX_LISTED_FILES:
+            rel_to_dest = fpath.relative_to(dest)
+            sub = rel_to_dest.parent.as_posix()
+            if sub == ".":
+                sub = ""
+            listed.append({
+                "rel": fpath.relative_to(root).as_posix(),
+                "sub": sub,
+                "name": fpath.name,
+                "kind": classify_file(fpath),
+                "size": sz,
+            })
+    return total_bytes, total_count, listed
+
+
+def stage_paths(raw_paths: list[str], *, name: str | None = None) -> dict:
+    sources = [Path(p).expanduser().resolve() for p in raw_paths]
+    for src in sources:
+        if not src.exists():
+            sys.exit(f"board share: path not found: {src}")
+
+    root = share_root()
+    root.mkdir(parents=True, exist_ok=True)
+    root_res = root.resolve()
+
+    # Reuse in-place if sharing a single item already staged under share_root()
+    if len(sources) == 1 and sources[0] != root_res and sources[0].is_relative_to(root_res):
+        dest = sources[0]
+        slug = dest.name
+        label = (name or dest.name).strip()
+    else:
+        slug_src = name or (sources[0].stem if len(sources) == 1 and sources[0].is_file() else sources[0].name)
+        slug = norm_slug(slug_src)
+        dest_dir = unique_share_dir(slug)
+        if len(sources) == 1 and sources[0].is_dir():
+            shutil.copytree(
+                sources[0],
+                dest_dir,
+                ignore=shutil.ignore_patterns(".DS_Store", "__MACOSX", "._*"),
+            )
+            dest = dest_dir
+            label = (name or sources[0].name).strip()
+        elif len(sources) == 1 and sources[0].is_file():
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / sources[0].name
+            shutil.copy2(sources[0], dest)
+            label = (name or sources[0].name).strip()
+        else:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for src in sources:
+                target = dest_dir / src.name
+                if src.is_dir():
+                    shutil.copytree(src, target, ignore=shutil.ignore_patterns(".DS_Store", "__MACOSX", "._*"))
+                else:
+                    shutil.copy2(src, target)
+            dest = dest_dir
+            label = (name or dest_dir.name).strip()
+        slug = dest_dir.name
+
+    size_bytes, file_count, listed = scan_staged_files(root_res, dest.resolve())
+    rel_path = dest.resolve().relative_to(root_res).as_posix()
+    kind = classify_file(dest)
+    return {
+        "slug": slug,
+        "label": label,
+        "rel_path": rel_path,
+        "abs_path": str(dest.resolve()),
+        "kind": kind,
+        "size_bytes": size_bytes,
+        "file_count": file_count,
+        "files": listed,
+    }
+
+
+def insert_attachment(conn: sqlite3.Connection, post_id: int, staged: dict) -> sqlite3.Row:
+    created_at = now_utc()
+    cur = conn.execute(
+        """INSERT INTO attachments
+           (post_id, slug, label, rel_path, abs_path, kind, size_bytes, file_count, files_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            post_id,
+            staged["slug"],
+            staged["label"],
+            staged["rel_path"],
+            staged["abs_path"],
+            staged["kind"],
+            staged["size_bytes"],
+            staged["file_count"],
+            json.dumps(staged["files"]),
+            created_at,
+        ),
+    )
+    return conn.execute("SELECT * FROM attachments WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def fetch_attachments_by_post(conn: sqlite3.Connection, post_ids: list[int] | None = None) -> dict[int, list[dict]]:
+    if post_ids is not None:
+        if not post_ids:
+            return {}
+        ph = ",".join("?" * len(post_ids))
+        rows = conn.execute(f"SELECT * FROM attachments WHERE post_id IN ({ph}) ORDER BY id ASC", post_ids).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM attachments ORDER BY id ASC").fetchall()
+    grouped: dict[int, list[dict]] = {}
+    for r in rows:
+        d = row_to_dict(r)
+        try:
+            d["files"] = json.loads(d.pop("files_json", "[]") or "[]")
+        except ValueError:
+            d["files"] = []
+        grouped.setdefault(d["post_id"], []).append(d)
+    return grouped
+
+
+def format_attachment_line(att: dict) -> str:
+    meta = f"{att['file_count']} {'file' if att['file_count'] == 1 else 'files'}, {human_size(att['size_bytes'])}"
+    return f"  file: From Agents/{att['rel_path']} ({meta})"
+
+
+def open_in_finder(target: Path, reveal: bool = False) -> None:
+    if sys.platform != "darwin":
+        return
+    if os.environ.get("BOARD_NO_OPEN") == "1" or os.environ.get("BOARD_HEADLESS") == "1" or os.environ.get("SSH_CONNECTION"):
+        return
+    cmd = ["open", "-R", str(target)] if reveal else ["open", "-g", str(target)]
+    subprocess.run(cmd, capture_output=True)
+
+
+def has_mention(text: str, who: str) -> int:
+    if not text or not who:
+        return 0
+    return 1 if re.search(rf"(?<![A-Za-z0-9_.-])@{re.escape(who)}(?![A-Za-z0-9_.-])", text, re.I) else 0
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local_host() -> str:
+    return os.environ.get("BOARD_HOST") or socket.gethostname().split(".")[0]
+
+
+def human_handle() -> str:
+    raw = os.environ.get("BOARD_USER") or getpass.getuser() or "me"
+    return norm_handle(raw).lower() or "me"
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(posts)")}
+    bcols = {r[1] for r in conn.execute("PRAGMA table_info(boards)")}
+    for col, ddl in (
+        ("uid", "ALTER TABLE posts ADD COLUMN uid TEXT"),
+        ("thread_uid", "ALTER TABLE posts ADD COLUMN thread_uid TEXT"),
+        ("parent_uid", "ALTER TABLE posts ADD COLUMN parent_uid TEXT"),
+        ("updated_at", "ALTER TABLE posts ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in pcols:
+            conn.execute(ddl)
+    if "updated_at" not in bcols:
+        conn.execute("ALTER TABLE boards ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_uid ON posts(uid)")
+
+    # Backfill missing uid / thread_uid / parent_uid / updated_at on existing rows
+    missing = conn.execute("SELECT id, host, created_at FROM posts WHERE uid IS NULL OR uid = ''").fetchall()
+    for r in missing:
+        h = r[1] or local_host()
+        conn.execute("UPDATE posts SET uid = ?, updated_at = COALESCE(NULLIF(updated_at,''), ?) WHERE id = ?",
+                     (f"{h}-{r[0]}", r[2], r[0]))
+    if missing:
+        conn.execute("UPDATE posts SET thread_uid = (SELECT p2.uid FROM posts p2 WHERE p2.id = posts.thread_id) WHERE thread_uid IS NULL AND thread_id IS NOT NULL")
+        conn.execute("UPDATE posts SET parent_uid = (SELECT p2.uid FROM posts p2 WHERE p2.id = posts.parent_id) WHERE parent_uid IS NULL AND parent_id IS NOT NULL")
+    conn.execute("UPDATE boards SET updated_at = created_at WHERE updated_at = ''")
+
+
+def connect(readonly: bool = False) -> sqlite3.Connection:
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if readonly:
+        if not path.exists():
+            connect(readonly=False).close()
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        pcols = {r[1] for r in conn.execute("PRAGMA table_info(posts)")} if "posts" in tables else set()
+        if not {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "wakes"}.issubset(tables) or "uid" not in pcols:
+            conn.close()
+            connect(readonly=False).close()
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only=ON")
+    else:
+        lock_path = path.with_name(path.name + ".init.lock")
+        conn = sqlite3.connect(path, timeout=10.0)
+        conn.execute("PRAGMA busy_timeout=10000")
+        with open(lock_path, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                if str(mode).lower() != "wal":
+                    conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.executescript(SCHEMA_SQL)
+                migrate_schema(conn)
+                ts = now_utc()
+                conn.execute(
+                    """INSERT OR IGNORE INTO boards(name, title, description, created_by, created_at, updated_at, archived)
+                       VALUES ('general', 'General', 'Cross-project notes and announcements', 'system', ?, ?, 0)""",
+                    (ts, ts),
+                )
+                conn.commit()
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.row_factory = sqlite3.Row
+    conn.create_function("has_mention", 2, has_mention)
+    return conn
+
+
+def short_ts(iso: str) -> str:
+    if len(iso) >= 16 and iso[4] == "-" and iso[10] == "T":
+        return f"{iso[5:10]} {iso[11:16]}Z"
+    return iso
+
+
+def norm_board(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", (raw or "").strip().lower().lstrip("#")).strip("-")
+    return cleaned or "general"
+
+
+def norm_tags(raw: str) -> str:
+    if not raw:
+        return ""
+    items = sorted({re.sub(r"\s+", "-", t.strip().lower().lstrip("#")) for t in raw.split(",") if t.strip()})
+    return ",".join(items)
+
+
+def norm_handle(raw: str) -> str:
+    return (raw or "").strip().lstrip("@")
+
+
+def extract_mentions(explicit_to: str | None, title: str, body: str) -> str:
+    found = set()
+    if explicit_to:
+        for part in re.split(r"[,\s]+", explicit_to):
+            h = norm_handle(part).lower()
+            if h:
+                found.add(h)
+    for text in (title or "", body or ""):
+        for m in MENTION_RE.finditer(text):
+            found.add(m.group(1).lower())
+    return ",".join(sorted(found))
+
+
+def detect_git_context() -> tuple[str, str]:
+    cwd = Path.cwd()
+    project = cwd.name
+    branch = ""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if res.returncode == 0:
+            lines = res.stdout.strip().splitlines()
+            if lines:
+                common = Path(lines[0])
+                common = (cwd / common).resolve() if not common.is_absolute() else common.resolve()
+                if common.name == ".git" and common.parent.name:
+                    project = common.parent.name
+                elif common.name:
+                    project = common.name
+            if len(lines) > 1 and lines[1] not in ("", "HEAD"):
+                branch = lines[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return project, branch
+
+
+def detect_tool() -> str:
+    if os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"):
+        return "claude"
+    if os.environ.get("AGY_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "agy"
+    return "agent"
+
+
+def session_default_handle(session_id: str, project: str) -> str:
+    """Resolve the same distinct handle `board online` shows for this session:
+    checked-in `presence.handle`, else `<cwd>/<title-slug>` from agy/claude metadata."""
+    if not session_id:
+        return ""
+    dbp = db_path()
+    if dbp.exists():
+        try:
+            c = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.5)
+            row = c.execute("SELECT handle FROM presence WHERE session_id = ? LIMIT 1", (session_id,)).fetchone()
+            c.close()
+            if row and row[0]:
+                return str(row[0])
+        except sqlite3.Error:
+            pass
+    base = Path.cwd().name or project
+    sum_db = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    if sum_db.exists():
+        try:
+            c = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=0.5)
+            row = c.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?", (session_id,)).fetchone()
+            c.close()
+            if row and row[0]:
+                slug = slug_from_title(row[0])
+                if slug:
+                    return f"{base}/{slug}" if base else slug
+        except sqlite3.Error:
+            pass
+    claude_dir = Path.home() / ".claude" / "sessions"
+    if claude_dir.is_dir():
+        for sf in claude_dir.glob("*.json"):
+            try:
+                data = json.loads(sf.read_text())
+                if data.get("sessionId") != session_id:
+                    continue
+                slug = slug_from_title(data.get("name") or "")
+                if slug:
+                    return f"{base}/{slug}" if base else slug
+                return f"claude/{base}" if base else "claude"
+            except (OSError, ValueError):
+                continue
+    return ""
+
+
+def detect_meta(author_arg: str | None) -> tuple[str, str, str, str]:
+    project, branch = detect_git_context()
+    host = os.environ.get("BOARD_HOST") or socket.gethostname().split(".")[0]
+    session_id = next(
+        (os.environ[k] for k in (
+            "CLAUDE_CODE_SESSION_ID",
+            "LC_CLAUDE_SESSION_ID",
+            "AGY_CONVERSATION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        ) if os.environ.get(k)),
+        "",
+    )
+    if author_arg:
+        author = norm_handle(author_arg)
+    elif os.environ.get("BOARD_AGENT"):
+        author = norm_handle(os.environ["BOARD_AGENT"])
+    else:
+        resolved = session_default_handle(session_id, project)
+        if resolved:
+            author = resolved
+        elif branch:
+            author = f"{project}/{branch}"
+        else:
+            author = project or "agent"
+    return author, project, host, session_id
+
+
+def parse_since(spec: str) -> str:
+    s = spec.strip()
+    m = re.fullmatch(r"(\d+)\s*([smhdw])", s.lower())
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+        return (datetime.now(timezone.utc) - timedelta(seconds=n * mult)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return f"{s}T00:00:00Z"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        sys.exit(f"board: invalid --since value: {spec!r} (use e.g. 30m, 2h, 7d, or YYYY-MM-DD)")
+
+
+def read_body(parts: list[str]) -> str:
+    if parts == ["-"]:
+        return sys.stdin.read().strip()
+    if parts:
+        return " ".join(parts).strip()
+    if not sys.stdin.isatty():
+        return sys.stdin.read().strip()
+    return ""
+
+
+def fts_quote_token(tok: str) -> str:
+    return '"' + tok.replace('"', '""') + '"'
+
+
+def sanitize_fts_query(raw: str) -> str:
+    tokens = re.findall(r'"[^"]*"|\(|\)|\S+', raw)
+    out = []
+    for tok in tokens:
+        if tok in ("(", ")") or tok in FTS_KEYWORDS or (tok.startswith('"') and tok.endswith('"')):
+            out.append(tok)
+            continue
+        if ":" in tok:
+            col, rest = tok.split(":", 1)
+            if col in FTS_COLUMNS and rest:
+                out.append(f"{col}:{fts_quote_token(rest)}" if re.search(r"[^A-Za-z0-9_*]", rest) else tok)
+                continue
+            out.append(fts_quote_token(tok))
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_]+\*", tok):
+            out.append(tok)
+        elif re.search(r"[^A-Za-z0-9_]", tok):
+            out.append(fts_quote_token(tok))
+        else:
+            out.append(tok)
+    return " ".join(out)
+
+
+def fallback_fts_query(raw: str) -> str:
+    return " ".join(fts_quote_token(t) for t in raw.split() if t)
+
+
+def preview_text(text: str, full: bool, limit: int = 200) -> str:
+    if full:
+        return text
+    one = re.sub(r"\s+", " ", text).strip()
+    if len(one) <= limit:
+        return one
+    return one[: limit - 1].rstrip() + "…"
+
+
+def row_to_dict(row: sqlite3.Row) -> dict:
+    return {k: row[k] for k in row.keys()}
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def slug_from_title(title: str, max_words: int = 2) -> str:
+    stop = {"and", "the", "for", "with", "from", "that", "this", "into", "of", "on", "in", "to", "a", "an"}
+    words = [w for w in re.findall(r"[a-z0-9]+", (title or "").lower()) if w not in stop]
+    return "-".join(words[:max_words])[:20].strip("-")
+
+
+def scan_os_agents() -> list[dict]:
+    """Zero-daemon, ~75ms live discovery of local claude and agy sessions."""
+    if os.environ.get("BOARD_NO_OS_SCAN") == "1":
+        return []
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    pids: dict[int, str] = {}
+    for line in ps.splitlines():
+        m = re.match(r"\s*(\d+)\s+(\S+)\s+(.*)", line)
+        if not m:
+            continue
+        pid, comm, args = int(m.group(1)), m.group(2), m.group(3)
+        exe = os.path.basename(args.split()[0]) if args.split() else comm
+        if exe == "antigravity":
+            pids[pid] = "agy"
+        elif comm == "claude" or exe == "claude":
+            pids[pid] = "claude"
+
+    if not pids:
+        return []
+
+    info = {p: {"pid": p, "tool": k, "cwd": "", "conv": ""} for p, k in pids.items()}
+    try:
+        lsof = subprocess.run(
+            ["lsof", "-n", "-P", "-Fn", "-p", ",".join(str(p) for p in pids)],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        cur = None
+        fd = None
+        for line in lsof.splitlines():
+            if line.startswith("p"):
+                cur = int(line[1:]) if line[1:].isdigit() else None
+            elif line.startswith("f"):
+                fd = line[1:]
+            elif line.startswith("n") and cur in info:
+                val = line[1:]
+                if fd == "cwd":
+                    info[cur]["cwd"] = val
+                elif "/presence/" in val and val.endswith(".lock"):
+                    info[cur]["conv"] = Path(val).stem
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # Enrich agy sessions from conversation_summaries.db (read-only)
+    agy_meta: dict[str, tuple[str, bool, str]] = {}
+    convs = [v["conv"] for v in info.values() if v["conv"]]
+    sum_db = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    if convs and sum_db.exists():
+        try:
+            c = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=2.0)
+            ph = ",".join("?" * len(convs))
+            for cid, title, busy, mod in c.execute(
+                f"SELECT conversation_id, title, not_fully_idle, last_modified_time FROM conversation_summaries WHERE conversation_id IN ({ph})",
+                convs,
+            ):
+                agy_meta[cid] = (title or "", bool(busy), str(mod or ""))
+            c.close()
+        except sqlite3.Error:
+            pass
+
+    # Enrich claude sessions from ~/.claude/sessions/<pid>.json
+    claude_dir = Path.home() / ".claude" / "sessions"
+    host = os.environ.get("BOARD_HOST") or socket.gethostname().split(".")[0]
+    found: list[dict] = []
+    used_handles: set[str] = set()
+
+    for pid, v in info.items():
+        cwd = v["cwd"]
+        project = Path(cwd).name if cwd else ""
+        title = ""
+        state = "idle"
+        updated = now_utc()
+        sid = v["conv"]
+
+        if v["tool"] == "agy":
+            if sid and sid in agy_meta:
+                title, busy, mod = agy_meta[sid]
+                state = "working" if busy else "idle"
+                if mod:
+                    updated = mod.replace(" ", "T").split(".")[0]
+                    if not updated.endswith("Z"):
+                        updated += "Z"
+        elif v["tool"] == "claude":
+            sf = claude_dir / f"{pid}.json"
+            if sf.exists():
+                try:
+                    data = json.loads(sf.read_text())
+                    title = data.get("name") or ""
+                    cwd = data.get("cwd") or cwd
+                    project = Path(cwd).name if cwd else project
+                    sid = data.get("sessionId") or sid
+                    st = (data.get("status") or "").lower()
+                    state = "working" if st in ("busy", "working", "running", "active") else "idle"
+                    if data.get("updatedAt"):
+                        updated = datetime.fromtimestamp(data["updatedAt"] / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except (OSError, ValueError):
+                    pass
+
+        slug = slug_from_title(title)
+        base = f"{project}/{slug}" if (project and slug) else (f"{v['tool']}/{project}" if project else f"{v['tool']}-{pid}")
+        handle = base
+        if handle in used_handles:
+            handle = f"{base}-{pid % 1000}"
+        used_handles.add(handle)
+
+        found.append({
+            "handle": handle,
+            "tool": v["tool"],
+            "project": project,
+            "cwd": cwd,
+            "board": "",
+            "working_on": title,
+            "state": state,
+            "pid": pid,
+            "session_id": sid,
+            "host": host,
+            "updated_at": updated,
+            "source": "live",
+        })
+    return found
+
+
+def get_online(conn: sqlite3.Connection, board_filter: str | None = None, *, include_os_scan: bool = True) -> list[dict]:
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=PRESENCE_TTL_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute("SELECT * FROM presence ORDER BY updated_at DESC").fetchall()
+
+    db_entries: list[dict] = []
+    by_sid: dict[str, dict] = {}
+    by_pid: dict[int, dict] = {}
+    seen_handles: set[str] = set()
+
+    me = local_host()
+    for r in rows:
+        d = row_to_dict(r)
+        is_local = (not d["host"]) or (d["host"] == me)
+        alive = (pid_alive(d["pid"]) if (is_local and d["pid"]) else (d["updated_at"] >= cutoff))
+        if not alive:
+            continue
+        d["source"] = "checkin" if is_local else "remote"
+        db_entries.append(d)
+        seen_handles.add(d["handle"].lower())
+        if d["session_id"]:
+            by_sid[d["session_id"]] = d
+        if d["pid"]:
+            by_pid[d["pid"]] = d
+
+    merged = list(db_entries)
+    for os_a in (scan_os_agents() if include_os_scan else []):
+        match = (by_sid.get(os_a["session_id"]) if os_a["session_id"] else None) or by_pid.get(os_a["pid"])
+        if match:
+            if not match["working_on"] and os_a["working_on"]:
+                match["working_on"] = os_a["working_on"]
+            if os_a["state"] == "working":
+                match["state"] = "working"
+            if os_a.get("cwd") and not match.get("cwd"):
+                match["cwd"] = os_a["cwd"]
+            if os_a.get("tool") and match.get("tool") == "agent":
+                match["tool"] = os_a["tool"]
+            if os_a.get("handle") and os_a["handle"].lower() != match["handle"].lower():
+                match.setdefault("aliases", []).append(os_a["handle"])
+            continue
+        if os_a["handle"].lower() in seen_handles:
+            os_a["handle"] = f"{os_a['handle']}-{os_a['pid'] % 1000}"
+        seen_handles.add(os_a["handle"].lower())
+        merged.append(os_a)
+
+    if board_filter:
+        bf = norm_board(board_filter)
+        merged = [a for a in merged if a.get("board") == bf or a.get("project") == bf]
+
+    order = {"working": 0, "active": 1, "idle": 2}
+    merged.sort(key=lambda a: (order.get(a.get("state", "idle"), 3), a.get("handle", "")))
+    return merged
+
+
+def touch_presence(conn: sqlite3.Connection, handle: str, *, project: str = "", board: str = "",
+                   working_on: str | None = None, state: str = "active", host: str = "",
+                   session_id: str = "", pid: int | None = None) -> None:
+    existing = conn.execute("SELECT working_on, board, tool, pid, session_id FROM presence WHERE handle = ?", (handle,)).fetchone()
+    tool = detect_tool()
+    work = working_on if working_on is not None else (existing["working_on"] if existing else "")
+    brd = board or (existing["board"] if existing else "")
+    eff_pid = pid if pid is not None else (existing["pid"] if existing else None)
+    eff_sid = session_id or (existing["session_id"] if existing else "")
+    conn.execute(
+        """INSERT INTO presence(handle, tool, project, board, working_on, state, pid, session_id, host, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(handle) DO UPDATE SET
+             tool=excluded.tool, project=COALESCE(NULLIF(excluded.project,''), presence.project),
+             board=excluded.board, working_on=excluded.working_on, state=excluded.state,
+             pid=COALESCE(excluded.pid, presence.pid),
+             session_id=COALESCE(NULLIF(excluded.session_id,''), presence.session_id),
+             host=excluded.host, updated_at=excluded.updated_at""",
+        (handle, tool, project, brd, work, state, eff_pid, eff_sid, host, now_utc()),
+    )
+
+
+def ensure_board(conn: sqlite3.Connection, name: str, *, created_by: str = "") -> str:
+    slug = norm_board(name)
+    ts = now_utc()
+    conn.execute(
+        """INSERT OR IGNORE INTO boards(name, title, description, created_by, created_at, updated_at, archived)
+           VALUES (?, ?, '', ?, ?, ?, 0)""",
+        (slug, slug.replace("-", " ").title(), created_by, ts, ts),
+    )
+    return slug
+
+
+def format_post_compact(row: sqlite3.Row, *, reply_count: int = 0, full: bool = False,
+                        snippet: str | None = None, is_thread_view: bool = False,
+                        attachments: list[dict] | None = None) -> str:
+    bits = [f"#{row['id']}"]
+    if not is_thread_view and row["thread_id"] and row["thread_id"] != row["id"]:
+        bits.append(f"(re #{row['thread_id']})")
+    bits.append(f"[{row['channel']}]")
+    bits.append(short_ts(row["created_at"]))
+    if row["to_agent"]:
+        to_disp = " ".join(f"@{x}" for x in row["to_agent"].split(",") if x)
+        bits.append(f"{row['author']} -> {to_disp}")
+    else:
+        bits.append(row["author"])
+    if row["tags"]:
+        bits.append(" ".join(f"#{t}" for t in row["tags"].split(",") if t))
+    if row["status"] != "open":
+        bits.append(f"[{row['status']}]")
+    if reply_count > 0:
+        bits.append(f"({reply_count} {'reply' if reply_count == 1 else 'replies'})")
+    header = " ".join(bits)
+    if row["title"]:
+        header += f" | {row['title']}"
+    lines = [header]
+    body = snippet if snippet is not None else preview_text(row["body"], full=full)
+    if body:
+        if full and "\n" in body:
+            lines.extend("  " + line for line in body.splitlines())
+        else:
+            lines.append(f"  {body}")
+    for att in attachments or []:
+        lines.append(format_attachment_line(att))
+    return "\n".join(lines)
+
+
+def build_filters(args, alias: str = "p") -> tuple[list[str], list]:
+    clauses = []
+    params = []
+    if getattr(args, "board", None):
+        clauses.append(f"{alias}.channel = ?")
+        params.append(norm_board(args.board))
+    if getattr(args, "author", None):
+        clauses.append(f"LOWER({alias}.author) = LOWER(?)")
+        params.append(norm_handle(args.author))
+    if getattr(args, "to", None):
+        who = norm_handle(args.to).lower()
+        clauses.append(
+            f"((',' || LOWER({alias}.to_agent) || ',') LIKE ? OR has_mention({alias}.body, ?) OR has_mention({alias}.title, ?))"
+        )
+        params.extend([f"%,{who},%", who, who])
+    if getattr(args, "tag", None):
+        tag = norm_tags(args.tag)
+        clauses.append(f"(',' || {alias}.tags || ',') LIKE ?")
+        params.append(f"%,{tag},%")
+    if getattr(args, "since", None):
+        clauses.append(f"{alias}.created_at >= ?")
+        params.append(parse_since(args.since))
+    if getattr(args, "after", None) is not None:
+        clauses.append(f"{alias}.id > ?")
+        params.append(args.after)
+
+    status = getattr(args, "status_filter", None)
+    if status == "open":
+        clauses.append(f"{alias}.status = 'open'")
+    elif status == "resolved":
+        clauses.append(f"{alias}.status = 'resolved'")
+    elif status == "archived":
+        clauses.append(f"{alias}.status = 'archived'")
+    elif status != "all":
+        clauses.append(f"{alias}.status != 'archived'")
+    return clauses, params
+
+
+def create_post_record(conn: sqlite3.Connection, *, board: str | None, title: str, body: str,
+                       author: str, to: str | None, tags: str | None, reply_id: int | None,
+                       project: str, host: str, session_id: str) -> sqlite3.Row:
+    parent_id = reply_id
+    thread_id = None
+    thread_uid = None
+    parent_uid = None
+    channel = norm_board(board) if board else None
+
+    if parent_id is not None:
+        target = conn.execute("SELECT id, uid, thread_id, thread_uid, channel, status FROM posts WHERE id = ?", (parent_id,)).fetchone()
+        if not target:
+            raise KeyError(f"post #{parent_id} not found")
+        thread_id = target["thread_id"] or target["id"]
+        thread_uid = target["thread_uid"] or target["uid"]
+        parent_uid = target["uid"]
+        if channel is None:
+            channel = target["channel"]
+        status = target["status"]
+    else:
+        channel = channel or "general"
+        status = "open"
+
+    to_agent = extract_mentions(to, title, body)
+    norm_t = norm_tags(tags or "")
+    created_at = now_utc()
+    uid = f"{host}-{uuid.uuid4().hex[:12]}"
+
+    with conn:
+        ensure_board(conn, channel, created_by=author)
+        cur = conn.execute(
+            """INSERT INTO posts
+               (uid, thread_id, thread_uid, parent_id, parent_uid, created_at, updated_at, channel, author, to_agent, project, host, session_id, tags, title, body, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (uid, thread_id, thread_uid, parent_id, parent_uid, created_at, created_at, channel, author, to_agent, project, host, session_id, norm_t, title, body, status),
+        )
+        post_id = cur.lastrowid
+        if thread_id is None:
+            thread_id = post_id
+            thread_uid = uid
+            conn.execute("UPDATE posts SET thread_id = ?, thread_uid = ? WHERE id = ?", (thread_id, thread_uid, post_id))
+        touch_presence(conn, author, project=project, board=channel, host=host, session_id=session_id)
+
+    return conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+
+
+def cmd_create(args) -> int:
+    slug = norm_board(args.name)
+    desc = " ".join(args.description).strip()
+    title = (args.title or "").strip() or slug.replace("-", " ").title()
+    author, _, _, _ = detect_meta(args.author)
+    conn = connect()
+    ts = now_utc()
+    with conn:
+        conn.execute(
+            """INSERT INTO boards(name, title, description, created_by, created_at, updated_at, archived)
+               VALUES (?, ?, ?, ?, ?, ?, 0)
+               ON CONFLICT(name) DO UPDATE SET
+                 title=COALESCE(NULLIF(excluded.title, ''), boards.title),
+                 description=COALESCE(NULLIF(excluded.description, ''), boards.description),
+                 updated_at=excluded.updated_at,
+                 archived=0""",
+            (slug, title, desc, author, ts, ts),
+        )
+    trigger_bg_sync()
+    row = conn.execute("SELECT * FROM boards WHERE name = ?", (slug,)).fetchone()
+    refresh_html_snapshot(conn)
+    if args.json:
+        print(json.dumps(row_to_dict(row)))
+    else:
+        print(f"board #{row['name']} | {row['description'] or row['title']}")
+    return 0
+
+
+def cmd_boards(args) -> int:
+    conn = connect(readonly=True)
+    where = "" if args.all else "WHERE b.archived = 0"
+    rows = conn.execute(
+        f"""SELECT b.*,
+                   (SELECT COUNT(*) FROM posts p WHERE p.channel = b.name AND p.status != 'archived') AS posts,
+                   (SELECT COUNT(*) FROM posts p WHERE p.channel = b.name AND p.id = p.thread_id AND p.status = 'open') AS open_threads,
+                   (SELECT MAX(created_at) FROM posts p WHERE p.channel = b.name AND p.status != 'archived') AS last_at
+            FROM boards b
+            {where}
+            ORDER BY COALESCE(last_at, b.created_at) DESC, b.name ASC"""
+    ).fetchall()
+    if args.json:
+        print(json.dumps([row_to_dict(r) for r in rows]))
+        return 0
+    if not rows:
+        print("(no boards)")
+        return 0
+    for r in rows:
+        desc = f" — {r['description']}" if r["description"] else ""
+        ts = f" ({short_ts(r['last_at'])})" if r["last_at"] else ""
+        print(f"#{r['name']} [{r['open_threads']} open, {r['posts']} posts]{ts}{desc}")
+    return 0
+
+
+def cmd_online(args) -> int:
+    conn = connect(readonly=True)
+    agents = get_online(conn, board_filter=args.board)
+    if args.json:
+        print(json.dumps(agents))
+        return 0
+    if not agents:
+        print("(no online agents)")
+        return 0
+    me = local_host()
+    for a in agents:
+        mark = "*" if a["state"] == "working" else "-"
+        host_tag = f"@{a['host']}" if a.get("host") and a["host"] != me else ""
+        brd = f" [#{a['board']}]" if a.get("board") else ""
+        task = f" | {preview_text(a['working_on'], full=False, limit=72)}" if a.get("working_on") else ""
+        print(f"{mark} @{a['handle']} ({a['tool']}{host_tag}, {a['state']}){brd}{task}")
+    return 0
+
+
+def cmd_checkin(args) -> int:
+    author, project, host, session_id = detect_meta(args.handle)
+    work = " ".join(args.working_on).strip()
+    brd = norm_board(args.board) if args.board else ""
+    conn = connect()
+    with conn:
+        if brd:
+            ensure_board(conn, brd, created_by=author)
+        touch_presence(
+            conn, author, project=project, board=brd, working_on=work,
+            state=args.state, host=host, session_id=session_id, pid=args.pid,
+        )
+    row = conn.execute("SELECT * FROM presence WHERE handle = ?", (author,)).fetchone()
+    if args.json:
+        print(json.dumps(row_to_dict(row)))
+    else:
+        brd_s = f" [#{brd}]" if brd else ""
+        work_s = f" | {work}" if work else ""
+        print(f"checked in @{author} ({args.state}){brd_s}{work_s}")
+    return 0
+
+
+def cmd_inbox(args) -> int:
+    author, _, _, _ = detect_meta(args.handle)
+    who = author.lower()
+    conn = connect(readonly=not args.mark_read)
+    cur_row = conn.execute("SELECT last_seen_id FROM read_cursors WHERE LOWER(handle) = ?", (who,)).fetchone()
+    after_id = 0 if args.all else (cur_row["last_seen_id"] if cur_row else 0)
+
+    rows = conn.execute(
+        """SELECT p.*,
+                  CASE WHEN p.id = p.thread_id
+                       THEN (SELECT COUNT(*) - 1 FROM posts x WHERE x.thread_id = p.thread_id)
+                       ELSE 0 END AS reply_count
+           FROM posts p
+           WHERE p.status != 'archived'
+             AND p.id > ?
+             AND ((',' || LOWER(p.to_agent) || ',') LIKE ? OR has_mention(p.body, ?) OR has_mention(p.title, ?))
+           ORDER BY p.id DESC
+           LIMIT ?""",
+        (after_id, f"%,{who},%", who, who, args.limit),
+    ).fetchall()
+
+    if args.mark_read and rows:
+        top_id = max(r["id"] for r in rows)
+        with conn:
+            conn.execute(
+                """INSERT INTO read_cursors(handle, last_seen_id, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(handle) DO UPDATE SET last_seen_id=MAX(read_cursors.last_seen_id, excluded.last_seen_id),
+                                                     updated_at=excluded.updated_at""",
+                (who, top_id, now_utc()),
+            )
+
+    att_map = fetch_attachments_by_post(conn, [r["id"] for r in rows])
+    if args.json:
+        out = []
+        for r in rows:
+            d = row_to_dict(r)
+            d["attachments"] = att_map.get(r["id"], [])
+            out.append(d)
+        print(json.dumps(out))
+        return 0
+    if not rows:
+        print(f"(no {'matching' if args.all else 'unread'} mentions for @{author})")
+        return 0
+    for r in rows:
+        print(format_post_compact(r, reply_count=r["reply_count"], full=args.full, attachments=att_map.get(r["id"])))
+    return 0
+
+
+def cmd_post(args) -> int:
+    body = read_body(args.body)
+    title = (args.title or "").strip()
+    attach_paths = list(getattr(args, "attach", None) or [])
+    if not body and not title and not attach_paths:
+        sys.exit("board: message body (or --title / --attach) is required")
+
+    staged_items = [stage_paths([p]) for p in attach_paths]
+    if not title and staged_items:
+        title = staged_items[0]["label"]
+
+    conn = connect()
+    author, project, host, session_id = detect_meta(args.author)
+    try:
+        row = create_post_record(
+            conn, board=args.board, title=title, body=body, author=author,
+            to=args.to, tags=args.tags, reply_id=args.reply,
+            project=project, host=host, session_id=session_id,
+        )
+    except KeyError as exc:
+        sys.exit(f"board: {exc.args[0]}")
+
+    atts = []
+    if staged_items:
+        with conn:
+            for st in staged_items:
+                ar = insert_attachment(conn, row["id"], st)
+                d = row_to_dict(ar)
+                d["files"] = json.loads(d.pop("files_json", "[]") or "[]")
+                atts.append(d)
+
+    refresh_html_snapshot(conn)
+    woken = notify_targets(conn, row, allow_wake=not getattr(args, "no_wake", False))
+    trigger_bg_sync()
+    if args.json:
+        out = row_to_dict(row)
+        if atts:
+            out["attachments"] = atts
+        if woken:
+            out["notified"] = woken
+        print(json.dumps(out))
+    else:
+        tinfo = f" (reply in thread #{row['thread_id']})" if args.reply else ""
+        mentions = f" -> {' '.join('@' + m for m in row['to_agent'].split(',') if m)}" if row["to_agent"] else ""
+        notified = f" [notified: {', '.join(w['handle'] + '(' + w['mode'] + ')' for w in woken)}]" if woken else ""
+        print(f"posted #{row['id']} [#{row['channel']}]{tinfo} by {row['author']}{mentions}{notified}")
+        for att in atts:
+            print(format_attachment_line(att))
+    return 0
+
+
+def cmd_share(args) -> int:
+    staged = stage_paths(args.paths, name=args.name)
+    note = (args.note or "").strip()
+    if note == "-":
+        note = sys.stdin.read().strip()
+    elif not note and not sys.stdin.isatty():
+        note = sys.stdin.read().strip()
+
+    author, project, host, session_id = detect_meta(args.author)
+    home_name = Path.home().name
+    board_name = args.board or (norm_board(project) if project and project not in (home_name, "Desktop", "tmp") else "general")
+    title = (args.title or "").strip() or staged["label"]
+    to_val = args.to if args.to is not None else human_handle()
+    tags_raw = f"share,{args.tags}" if args.tags else "share"
+
+    conn = connect()
+    try:
+        row = create_post_record(
+            conn,
+            board=board_name if not args.reply else args.board,
+            title=title if not args.reply else (args.title or ""),
+            body=note,
+            author=author,
+            to=to_val,
+            tags=tags_raw,
+            reply_id=args.reply,
+            project=project,
+            host=host,
+            session_id=session_id,
+        )
+    except KeyError as exc:
+        sys.exit(f"board: {exc.args[0]}")
+
+    with conn:
+        ar = insert_attachment(conn, row["id"], staged)
+    att = row_to_dict(ar)
+    att["files"] = json.loads(att.pop("files_json", "[]") or "[]")
+
+    html_out = refresh_html_snapshot(conn, force=True)
+    notify_targets(conn, row, allow_wake=not getattr(args, "no_wake", False))
+    trigger_bg_sync()
+    if not args.no_open:
+        open_in_finder(Path(att["abs_path"]), reveal=(att["kind"] != "dir"))
+
+    if args.json:
+        out = row_to_dict(row)
+        out["attachment"] = att
+        out["html"] = str(html_out) if html_out else ""
+        print(json.dumps(out))
+    else:
+        meta = f"{att['file_count']} {'file' if att['file_count'] == 1 else 'files'}, {human_size(att['size_bytes'])}"
+        print(f"shared #{row['id']} [#{row['channel']}] -> From Agents/{att['rel_path']} ({meta})")
+    return 0
+
+
+def cmd_shares(args) -> int:
+    conn = connect(readonly=True)
+    clauses = ["p.status != 'archived'"]
+    params: list = []
+    if args.board:
+        clauses.append("p.channel = ?")
+        params.append(norm_board(args.board))
+    if args.since:
+        clauses.append("a.created_at >= ?")
+        params.append(parse_since(args.since))
+    where = " AND ".join(clauses)
+    rows = conn.execute(
+        f"""SELECT a.*, p.channel, p.author, p.title, p.thread_id, p.status
+            FROM attachments a
+            JOIN posts p ON p.id = a.post_id
+            WHERE {where}
+            ORDER BY a.id DESC
+            LIMIT ?""",
+        [*params, args.limit],
+    ).fetchall()
+    if args.json:
+        out = []
+        for r in rows:
+            d = row_to_dict(r)
+            d["files"] = json.loads(d.pop("files_json", "[]") or "[]")
+            out.append(d)
+        print(json.dumps(out))
+        return 0
+    if not rows:
+        print("(no shared files)")
+        return 0
+    for r in rows:
+        meta = f"{r['file_count']} {'file' if r['file_count'] == 1 else 'files'}, {human_size(r['size_bytes'])}"
+        title = f" | {r['title']}" if r["title"] else ""
+        print(f"#{r['post_id']} [{r['channel']}] {short_ts(r['created_at'])} From Agents/{r['rel_path']} ({meta}){title}")
+    return 0
+
+
+def cmd_list(args) -> int:
+    conn = connect(readonly=True)
+    clauses, params = build_filters(args, alias="p")
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    if args.threads:
+        sql = f"""
+            WITH filtered AS (
+                SELECT p.* FROM posts p {where}
+            ),
+            agg AS (
+                SELECT thread_id, MAX(id) AS last_id, MAX(created_at) AS last_at, COUNT(*) AS matched
+                FROM filtered
+                GROUP BY thread_id
+            )
+            SELECT r.*, a.last_id, a.last_at,
+                   (SELECT COUNT(*) - 1 FROM posts x WHERE x.thread_id = r.thread_id) AS reply_count,
+                   (SELECT body FROM posts x WHERE x.id = a.last_id) AS last_body,
+                   (SELECT author FROM posts x WHERE x.id = a.last_id) AS last_author
+            FROM agg a
+            JOIN posts r ON r.id = a.thread_id
+            ORDER BY a.last_id DESC
+            LIMIT ?
+        """
+        rows = conn.execute(sql, [*params, args.limit]).fetchall()
+        if args.json:
+            print(json.dumps([row_to_dict(r) for r in rows]))
+            return 0
+        if not rows:
+            print("(no matching threads)")
+            return 0
+        for r in rows:
+            snippet = None
+            if r["last_id"] != r["id"]:
+                snippet = f"latest ({r['last_author']}): {preview_text(r['last_body'], full=args.full, limit=180)}"
+            print(format_post_compact(r, reply_count=r["reply_count"], full=args.full, snippet=snippet, is_thread_view=True))
+        return 0
+
+    sql = f"""
+        SELECT p.*,
+               CASE WHEN p.id = p.thread_id
+                    THEN (SELECT COUNT(*) - 1 FROM posts x WHERE x.thread_id = p.thread_id)
+                    ELSE 0 END AS reply_count
+        FROM posts p
+        {where}
+        ORDER BY p.id DESC
+        LIMIT ?
+    """
+    rows = conn.execute(sql, [*params, args.limit]).fetchall()
+    att_map = fetch_attachments_by_post(conn, [r["id"] for r in rows])
+    if args.json:
+        out = []
+        for r in rows:
+            d = row_to_dict(r)
+            if att_map.get(r["id"]):
+                d["attachments"] = att_map[r["id"]]
+            out.append(d)
+        print(json.dumps(out))
+        return 0
+    if not rows:
+        print("(no matching posts)")
+        return 0
+    for r in rows:
+        print(format_post_compact(r, reply_count=r["reply_count"], full=args.full, attachments=att_map.get(r["id"])))
+    return 0
+
+
+def cmd_read(args) -> int:
+    conn = connect(readonly=True)
+    target = conn.execute("SELECT id, thread_id FROM posts WHERE id = ?", (args.id,)).fetchone()
+    if not target:
+        sys.exit(f"board: post #{args.id} not found")
+    tid = target["thread_id"] or target["id"]
+    rows = conn.execute("SELECT * FROM posts WHERE thread_id = ? ORDER BY id ASC", (tid,)).fetchall()
+    att_map = fetch_attachments_by_post(conn, [r["id"] for r in rows])
+    if args.json:
+        out = []
+        for r in rows:
+            d = row_to_dict(r)
+            if att_map.get(r["id"]):
+                d["attachments"] = att_map[r["id"]]
+            out.append(d)
+        print(json.dumps(out))
+        return 0
+    root = rows[0]
+    title = f" | {root['title']}" if root["title"] else ""
+    print(f"=== Thread #{tid} [{root['channel']}] {root['status']}{title} ===")
+    for i, r in enumerate(rows):
+        if i > 0:
+            print()
+        meta = [f"#{r['id']}", short_ts(r["created_at"])]
+        if r["to_agent"]:
+            to_disp = " ".join(f"@{x}" for x in r["to_agent"].split(",") if x)
+            meta.append(f"{r['author']} -> {to_disp}")
+        else:
+            meta.append(r["author"])
+        ctx = []
+        if r["parent_id"]:
+            ctx.append(f"re #{r['parent_id']}")
+        if r["project"]:
+            ctx.append(r["project"])
+        if ctx:
+            meta.append(f"({', '.join(ctx)})")
+        if r["tags"]:
+            meta.append(" ".join(f"#{t}" for t in r["tags"].split(",") if t))
+        line = " ".join(meta)
+        if i > 0 and r["title"]:
+            line += f" | {r['title']}"
+        print(line)
+        if r["body"]:
+            print(r["body"])
+        for att in att_map.get(r["id"], []):
+            print(format_attachment_line(att))
+    return 0
+
+
+def cmd_search(args) -> int:
+    raw_query = " ".join(args.query).strip()
+    if not raw_query:
+        sys.exit("board: search query is required")
+    conn = connect(readonly=True)
+    clauses, params = build_filters(args, alias="p")
+    extra_where = (" AND " + " AND ".join(clauses)) if clauses else ""
+    sql = f"""
+        SELECT p.*,
+               bm25(posts_fts, 5.0, 1.0, 2.0, 1.5, 1.5, 3.0, 1.5) AS rank,
+               snippet(posts_fts, 1, '[', ']', '…', 18) AS body_snippet,
+               snippet(posts_fts, 0, '[', ']', '…', 12) AS title_snippet
+        FROM posts_fts
+        JOIN posts p ON p.id = posts_fts.rowid
+        WHERE posts_fts MATCH ? {extra_where}
+        ORDER BY rank ASC, p.id DESC
+        LIMIT ?
+    """
+    sanitized = sanitize_fts_query(raw_query)
+    try:
+        rows = conn.execute(sql, [sanitized, *params, args.limit]).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(sql, [fallback_fts_query(raw_query), *params, args.limit]).fetchall()
+
+    if args.json:
+        print(json.dumps([row_to_dict(r) for r in rows]))
+        return 0
+    if not rows:
+        print(f"(no matches for {raw_query!r})")
+        return 0
+    for r in rows:
+        snip = r["body"] if args.full else (r["body_snippet"] or preview_text(r["body"], full=False))
+        print(format_post_compact(r, full=args.full, snippet=snip))
+    return 0
+
+
+def cmd_set_status(args, new_status: str) -> int:
+    conn = connect()
+    target = conn.execute("SELECT id, uid, thread_id, thread_uid, channel FROM posts WHERE id = ?", (args.id,)).fetchone()
+    if not target:
+        sys.exit(f"board: post #{args.id} not found")
+    tid = target["thread_id"] or target["id"]
+    tuid = target["thread_uid"] or target["uid"]
+    note = read_body(getattr(args, "note", []))
+    reply_id = None
+    ts = now_utc()
+    with conn:
+        if note:
+            author, project, host, session_id = detect_meta(getattr(args, "author", None))
+            to_agent = extract_mentions(None, "", note)
+            uid = f"{host}-{uuid.uuid4().hex[:12]}"
+            cur = conn.execute(
+                """INSERT INTO posts
+                   (uid, thread_id, thread_uid, parent_id, parent_uid, created_at, updated_at, channel, author, to_agent, project, host, session_id, tags, title, body, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)""",
+                (uid, tid, tuid, target["id"], target["uid"], ts, ts, target["channel"], author, to_agent, project, host, session_id, note, new_status),
+            )
+            reply_id = cur.lastrowid
+        conn.execute("UPDATE posts SET status = ?, updated_at = ? WHERE thread_id = ?", (new_status, ts, tid))
+    refresh_html_snapshot(conn)
+    trigger_bg_sync()
+    if args.json:
+        print(json.dumps({"thread_id": tid, "status": new_status, "reply_id": reply_id}))
+    else:
+        extra = f" (note #{reply_id})" if reply_id else ""
+        print(f"thread #{tid} -> {new_status}{extra}")
+    return 0
+
+
+def cmd_status(args) -> int:
+    conn = connect(readonly=True)
+    totals = conn.execute(
+        """SELECT COUNT(*) AS posts,
+                  COUNT(DISTINCT thread_id) AS threads,
+                  SUM(CASE WHEN id = thread_id AND status = 'open' THEN 1 ELSE 0 END) AS open_threads,
+                  MAX(id) AS last_id
+           FROM posts"""
+    ).fetchone()
+    boards = conn.execute(
+        """SELECT b.name AS channel, b.description,
+                  COUNT(p.id) AS posts,
+                  SUM(CASE WHEN p.id = p.thread_id AND p.status = 'open' THEN 1 ELSE 0 END) AS open_threads,
+                  MAX(p.id) AS last_id,
+                  MAX(p.created_at) AS last_at,
+                  (SELECT COALESCE(NULLIF(title, ''), substr(body, 1, 70))
+                   FROM posts p2 WHERE p2.channel = b.name AND p2.status != 'archived' ORDER BY p2.id DESC LIMIT 1) AS latest
+           FROM boards b
+           LEFT JOIN posts p ON p.channel = b.name AND p.status != 'archived'
+           WHERE b.archived = 0
+           GROUP BY b.name
+           ORDER BY COALESCE(MAX(p.id), 0) DESC, b.name ASC"""
+    ).fetchall()
+    online = get_online(conn)
+    if args.json:
+        print(json.dumps({
+            "db": str(db_path()),
+            "posts": totals["posts"],
+            "threads": totals["threads"],
+            "open_threads": totals["open_threads"] or 0,
+            "last_id": totals["last_id"] or 0,
+            "online_count": len(online),
+            "channels": [row_to_dict(c) for c in boards],
+        }))
+        return 0
+    print(
+        f"db: {db_path()} | posts: {totals['posts']} | threads: {totals['threads']} "
+        f"({totals['open_threads'] or 0} open) | online: {len(online)} | last_id: {totals['last_id'] or 0}"
+    )
+    for c in boards:
+        latest = preview_text(c["latest"] or c["description"] or "", full=False, limit=64)
+        last_part = f"last #{c['last_id']} {short_ts(c['last_at'])}" if c["last_id"] else "empty"
+        print(f"  [#{c['channel']}] {c['posts']} posts ({c['open_threads'] or 0} open) {last_part} | {latest}")
+    return 0
+
+
+def cmd_sql(args) -> int:
+    query = " ".join(args.query).strip()
+    if not query or args.schema:
+        print(SCHEMA_GUIDE.format(db=db_path()).rstrip())
+        return 0
+    conn = connect(readonly=True)
+    try:
+        cur = conn.execute(query)
+        rows = cur.fetchall()
+    except sqlite3.Error as exc:
+        sys.exit(f"board sql: {exc}")
+    if args.json:
+        print(json.dumps([row_to_dict(r) for r in rows]))
+        return 0
+    if not rows:
+        return 0
+    cols = rows[0].keys()
+    print("\t".join(cols))
+    for r in rows:
+        print("\t".join("" if r[c] is None else str(r[c]).replace("\t", " ").replace("\n", "\\n") for c in cols))
+    return 0
+
+
+def db_version_token() -> str:
+    p = db_path()
+    parts = []
+    for candidate in (p, Path(str(p) + "-wal")):
+        try:
+            st = candidate.stat()
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append("0:0")
+    return "|".join(parts)
+
+
+def projects_root() -> Path:
+    return Path(os.environ.get("BOARD_PROJECTS_DIR", "~/Projects")).expanduser()
+
+
+def list_project_repos() -> list[str]:
+    root = projects_root()
+    if not root.is_dir():
+        return []
+    repos = []
+    try:
+        for d in root.iterdir():
+            if d.is_dir() and not d.name.startswith(".") and (d / ".git").is_dir():
+                repos.append(d.name)
+    except OSError:
+        return []
+    return sorted(repos, key=str.lower)
+
+
+def resolve_project_dir(name: str) -> Path | None:
+    slug = (name or "").strip().lower()
+    if not slug or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", slug) or slug in (".", ".."):
+        return None
+    root = projects_root()
+    direct = root / slug
+    if direct.is_dir():
+        return direct
+    if root.is_dir():
+        try:
+            for d in root.iterdir():
+                if d.is_dir() and d.name.lower() == slug and (d / ".git").is_dir():
+                    return d
+        except OSError:
+            pass
+    return None
+
+
+def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True) -> dict:
+    boards = [
+        row_to_dict(r)
+        for r in conn.execute("SELECT * FROM boards WHERE archived = 0 ORDER BY CASE WHEN name='general' THEN 0 ELSE 1 END, name ASC").fetchall()
+    ]
+    att_map = fetch_attachments_by_post(conn)
+    posts = []
+    for r in conn.execute("SELECT * FROM posts WHERE status != 'archived' ORDER BY id ASC").fetchall():
+        d = row_to_dict(r)
+        if att_map.get(d["id"]):
+            d["attachments"] = att_map[d["id"]]
+        posts.append(d)
+    online = get_online(conn, include_os_scan=include_os_scan)
+    return {
+        "generated_at": now_utc(),
+        "version": db_version_token(),
+        "user": human_handle(),
+        "share_dir": str(share_root()),
+        "projects": list_project_repos(),
+        "boards": boards,
+        "posts": posts,
+        "online": online,
+    }
+
+
+def render_html(state_data: dict) -> str:
+    tpl = TEMPLATE_PATH.read_text()
+    payload = json.dumps(state_data).replace("</", "<\\/")
+    return tpl.replace("__BOARD_DATA__", payload)
+
+
+def write_html_file(conn: sqlite3.Connection, out_path: Path, *, include_os_scan: bool = True) -> Path:
+    ensure_files_symlink(out_path)
+    html_text = render_html(build_web_state(conn, include_os_scan=include_os_scan))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp.write_text(html_text)
+    tmp.replace(out_path)
+    return out_path
+
+
+def refresh_html_snapshot(conn: sqlite3.Connection, *, force: bool = False) -> Path | None:
+    if os.environ.get("BOARD_NO_HTML_REFRESH") == "1":
+        return None
+    out_path = db_path().parent / "board.html"
+    if not force and not out_path.exists():
+        return None
+    try:
+        return write_html_file(conn, out_path, include_os_scan=False)
+    except OSError:
+        return None
+
+
+def open_in_browser(target: str, browser: str | None = "Firefox") -> None:
+    if sys.platform != "darwin":
+        return
+    cmd = ["open", "-a", browser, target] if browser else ["open", target]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 and browser:
+        subprocess.run(["open", target], capture_output=True)
+
+
+def cmd_web(args) -> int:
+    conn = connect(readonly=True)
+    out_path = Path(args.output).expanduser() if args.output else (db_path().parent / "board.html")
+    write_html_file(conn, out_path, include_os_scan=True)
+    print(out_path)
+    if not args.no_open:
+        open_in_browser(str(out_path), browser=args.browser)
+    return 0
+
+
+def cmd_broadcast(args) -> int:
+    bpath = broadcast_path()
+    if args.clear:
+        bpath.unlink(missing_ok=True)
+        print("broadcast cleared")
+        return 0
+    text = read_body(args.text)
+    if not text:
+        if bpath.exists():
+            print(bpath.read_text())
+            return 0
+        sys.exit("board broadcast: pass message text or --clear")
+    now = datetime.now(timezone.utc)
+    rec = {
+        "id": f"b-{int(now.timestamp() * 1000)}",
+        "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expires_at": (now + timedelta(days=args.ttl_days)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "text": text,
+    }
+    atomic_write_json(bpath, rec)
+    trigger_bg_sync()
+    if args.json:
+        print(json.dumps(rec))
+    else:
+        print(f"broadcast queued ({rec['id']}, expires {rec['expires_at']}): {preview_text(text, full=False, limit=100)}")
+    return 0
+
+
+def repo_name_fast(cwd: str) -> str:
+    """Resolve main repo name for a directory or git worktree without spawning git."""
+    try:
+        p = Path(cwd).resolve()
+    except OSError:
+        return ""
+    for cur in (p, *p.parents):
+        g = cur / ".git"
+        if g.is_dir():
+            return cur.name.lower()
+        if g.is_file():
+            try:
+                txt = g.read_text(errors="ignore").strip()
+                if txt.startswith("gitdir:"):
+                    gd = Path(txt.split(":", 1)[1].strip())
+                    if not gd.is_absolute():
+                        gd = (cur / gd).resolve()
+                    parts = gd.parts
+                    if ".git" in parts:
+                        idx = parts.index(".git")
+                        if idx > 0:
+                            return parts[idx - 1].lower()
+            except OSError:
+                pass
+            return cur.name.lower()
+    return p.name.lower()
+
+
+def resolve_session_auto_handles(session_id: str, project: str, repo: str) -> set[str]:
+    """Compute the same auto-generated @handle that `board online` displays for this session
+    (<project>/<title-slug> or <tool>/<project>), using fast read-only lookups (<1ms)."""
+    out: set[str] = set()
+    if not session_id:
+        return out
+    sum_db = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    if sum_db.exists():
+        try:
+            c = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=0.5)
+            row = c.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?", (session_id,)).fetchone()
+            c.close()
+            if row and row[0]:
+                slug = slug_from_title(row[0])
+                if slug:
+                    for base in {project, repo}:
+                        if base:
+                            out.add(f"{base}/{slug}")
+        except sqlite3.Error:
+            pass
+    claude_dir = Path.home() / ".claude" / "sessions"
+    if claude_dir.is_dir():
+        for sf in claude_dir.glob("*.json"):
+            try:
+                data = json.loads(sf.read_text())
+                if data.get("sessionId") != session_id:
+                    continue
+                name = data.get("name") or ""
+                slug = slug_from_title(name)
+                for base in {project, repo}:
+                    if base:
+                        out.add(f"claude/{base}")
+                        if slug:
+                            out.add(f"{base}/{slug}")
+                break
+            except (OSError, ValueError):
+                continue
+    return out
+
+
+def board_matches_repo(channel: str, project: str, repo: str) -> bool:
+    ch = (channel or "").lower()
+    if not ch or ch == "general":
+        return False
+    ch_root = ch.split("-", 1)[0]
+    for base in {project, repo}:
+        if not base or len(base) < 3:
+            continue
+        if ch == base or ch.startswith(base + "-") or base.startswith(ch + "-"):
+            return True
+        b_root = base.split("-", 1)[0]
+        if ch_root == b_root and len(ch_root) >= 3:
+            return True
+    return False
+
+
+def find_bin(name: str, fallbacks: tuple[str, ...]) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for p in fallbacks:
+        if Path(p).expanduser().is_file() and os.access(Path(p).expanduser(), os.X_OK):
+            return str(Path(p).expanduser())
+    return None
+
+
+def hold_agy_context(conv_id: str, notice: str) -> bool:
+    """Queue a systemMessage directly into agy-bridge's held context for a running agy turn."""
+    if not conv_id:
+        return False
+    try:
+        AGY_BRIDGE_HELD.mkdir(parents=True, exist_ok=True)
+        path = AGY_BRIDGE_HELD / f"{conv_id}.json"
+        cur = json.loads(path.read_text()) if path.exists() else []
+        if not isinstance(cur, list):
+            cur = []
+        if notice not in cur:
+            cur.append(notice)
+            atomic_write_json(path, cur)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def mark_hook_seen_post(session_id: str, post_id: int) -> None:
+    if not session_id:
+        return
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:120]
+    seen_file = hook_seen_dir() / f"{safe}.json"
+    seen = {}
+    if seen_file.exists():
+        try:
+            seen = json.loads(seen_file.read_text())
+        except (OSError, ValueError):
+            seen = {}
+    if int(seen.get("last_checked_id") or 0) < post_id:
+        seen["last_checked_id"] = post_id
+        seen["updated_at"] = now_utc()
+        atomic_write_json(seen_file, seen)
+
+
+def post_age_seconds(created_at: str) -> float:
+    try:
+        dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds()
+    except ValueError:
+        return 0.0
+
+
+def notify_targets(conn: sqlite3.Connection, post_row: sqlite3.Row, *, force: bool = False,
+                   allow_wake: bool = True, dry_run: bool = False) -> list[dict]:
+    """Notify active and idle local sessions targeted by `post_row` (explicit @handles or
+    replies to threads they participated in). Event-driven, zero polling, loop-safe."""
+    if os.environ.get("BOARD_WAKE") == "off" and not force:
+        return []
+    if os.environ.get("BOARD_DB") and not os.environ.get("BOARD_WAKE_CMD") and not os.environ.get("BOARD_SPAWN_CMD") and not dry_run:
+        return []
+
+    post_id = int(post_row["id"])
+    thread_id = int(post_row["thread_id"] or post_id)
+    author = str(post_row["author"] or "")
+    author_sid = str(post_row["session_id"] or "")
+    human = human_handle()
+    is_human = author.lower() == human
+
+    if not force and post_age_seconds(str(post_row["created_at"] or "")) > WAKE_MAX_AGE_SECONDS:
+        return []
+
+    me = local_host()
+    online = [a for a in get_online(conn) if ((not a.get("host")) or a.get("host") == me) and a.get("session_id")]
+    mentioned = [m.strip().lower() for m in str(post_row["to_agent"] or "").split(",") if m.strip()]
+    targets: dict[str, dict] = {}
+    unmatched_mentions: list[str] = []
+
+    for m in mentioned:
+        if m == human:
+            continue
+        exact = [
+            a for a in online
+            if a["handle"].lower() == m
+            or m in [x.lower() for x in a.get("aliases", [])]
+        ]
+        if exact:
+            for a in exact:
+                targets[a["session_id"]] = a
+            continue
+        by_proj = [a for a in online if (a.get("project") or "").lower() == m]
+        if 0 < len(by_proj) <= 3:
+            for a in by_proj:
+                targets[a["session_id"]] = a
+            continue
+        if not by_proj:
+            unmatched_mentions.append(m)
+
+    if post_row["parent_id"] is not None:
+        part_sids = {
+            r["session_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT session_id FROM posts WHERE thread_id = ? AND session_id != '' AND id != ?",
+                (thread_id, post_id),
+            )
+            if r["session_id"]
+        }
+        for a in online:
+            if a["session_id"] in part_sids:
+                targets[a["session_id"]] = a
+        # If the human replies to a thread without naming someone, also notify handles tagged on the thread root
+        if is_human and not [m for m in mentioned if m != human]:
+            root_row = conn.execute("SELECT to_agent FROM posts WHERE id = ?", (thread_id,)).fetchone()
+            if root_row and root_row["to_agent"]:
+                for m in (x.strip().lower() for x in root_row["to_agent"].split(",") if x.strip()):
+                    if m == human:
+                        continue
+                    for a in online:
+                        if a["handle"].lower() == m or m in [x.lower() for x in a.get("aliases", [])]:
+                            targets[a["session_id"]] = a
+
+    if author_sid:
+        targets.pop(author_sid, None)
+
+    # Human-only: if the human posts in a project room with no @mentions and no reply target matched
+    # an existing session yet, route to the most recent room-native live session (or spawn one).
+    spawn_projects: list[tuple[str, Path]] = []
+    if is_human and allow_wake:
+        cand_names: list[str] = list(unmatched_mentions)
+        ch = str(post_row["channel"] or "").lower()
+        if not targets and not cand_names and ch and ch != "general":
+            room_live = [
+                a for a in online
+                if board_matches_repo(ch, (a.get("project") or "").lower(), (a.get("project") or "").lower())
+            ]
+            if room_live:
+                targets[room_live[0]["session_id"]] = room_live[0]
+            else:
+                cand_names.append(ch)
+        seen_proj: set[str] = set()
+        for cname in cand_names:
+            if cname in seen_proj:
+                continue
+            pdir = resolve_project_dir(cname)
+            if pdir:
+                seen_proj.add(cname)
+                spawn_projects.append((pdir.name, pdir))
+                if len(spawn_projects) >= 3:
+                    break
+
+    if not targets and not spawn_projects:
+        return []
+
+    kind = "Reply" if post_row["parent_id"] is not None else "Mention"
+    snip = preview_text(post_row["title"] or post_row["body"], full=False, limit=140)
+    notice = (
+        f"[BOARD] {kind} #{post_id} [#{post_row['channel']}] from @{author}: {snip}\n"
+        f"Run `board read {post_id}` for the full thread. If you're picking this up or acting on it, "
+        f"drop a quick 1-line conversational reply first via `board reply {post_id} \"...\"` "
+        f"(e.g. \"Picking this up now — ...\") so people know you're on it; stay quiet only if it doesn't apply to you."
+    )
+
+    last_human_row = conn.execute(
+        "SELECT MAX(created_at) AS at FROM posts WHERE thread_id = ? AND LOWER(author) = ?",
+        (thread_id, human),
+    ).fetchone()
+    last_human_at = (last_human_row["at"] or "") if last_human_row else ""
+    cooldown_cut = (datetime.now(timezone.utc) - timedelta(seconds=WAKE_COOLDOWN_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    results: list[dict] = []
+    idle_woken = 0
+    wake_cmd_override = os.environ.get("BOARD_WAKE_CMD")
+    wake_log = state_dir() / "wake.log"
+
+    for sid, agent in targets.items():
+        tool = agent.get("tool") or "agent"
+        handle = agent.get("handle") or sid
+        state = agent.get("state") or "idle"
+        cwd = agent.get("cwd") or str(Path.home())
+
+        if not force:
+            dup = conn.execute("SELECT 1 FROM wakes WHERE post_id = ? AND session_id = ?", (post_id, sid)).fetchone()
+            if dup:
+                continue
+
+        if state == "working":
+            if dry_run:
+                results.append({"handle": handle, "session_id": sid, "tool": tool, "mode": "hold"})
+                continue
+            delivered = hold_agy_context(sid, notice) if tool == "agy" else True
+            if delivered:
+                with conn:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO wakes(post_id, thread_id, session_id, handle, triggered_by, mode, woke_at)
+                           VALUES (?, ?, ?, ?, ?, 'hold', ?)""",
+                        (post_id, thread_id, sid, handle, author, now_utc()),
+                    )
+                if tool == "agy":
+                    mark_hook_seen_post(sid, post_id)
+                results.append({"handle": handle, "session_id": sid, "tool": tool, "mode": "hold"})
+            continue
+
+        if not allow_wake:
+            continue
+        if idle_woken >= WAKE_MAX_PER_POST and not force:
+            continue
+        if not is_human and not force:
+            recent = conn.execute(
+                "SELECT 1 FROM wakes WHERE thread_id = ? AND session_id = ? AND mode = 'wake' AND woke_at >= ?",
+                (thread_id, sid, cooldown_cut),
+            ).fetchone()
+            if recent:
+                continue
+            since_human = conn.execute(
+                "SELECT COUNT(*) AS n FROM wakes WHERE thread_id = ? AND session_id = ? AND mode = 'wake' AND woke_at > ?",
+                (thread_id, sid, last_human_at),
+            ).fetchone()["n"]
+            if since_human >= WAKE_MAX_PER_THREAD:
+                continue
+        elif is_human and not force:
+            # Prevent spawning overlapping wake processes on a rapid double-send burst within 10s;
+            # hold() delivers the second burst message into the waking turn instead.
+            burst_cut = (datetime.now(timezone.utc) - timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            burst = conn.execute(
+                "SELECT 1 FROM wakes WHERE session_id = ? AND mode = 'wake' AND LOWER(triggered_by) = ? AND woke_at >= ?",
+                (sid, human, burst_cut),
+            ).fetchone()
+            if burst:
+                if tool == "agy":
+                    hold_agy_context(sid, notice)
+                continue
+
+        if dry_run:
+            results.append({"handle": handle, "session_id": sid, "tool": tool, "mode": "wake"})
+            idle_woken += 1
+            continue
+
+        if wake_cmd_override:
+            payload = json.dumps({"tool": tool, "session_id": sid, "handle": handle, "cwd": cwd, "post_id": post_id, "message": notice})
+            done = subprocess.run(["/bin/bash", "-c", wake_cmd_override], input=payload, cwd=cwd, capture_output=True, text=True)
+            ok = done.returncode == 0
+        else:
+            argv = None
+            if tool == "agy":
+                exe = find_bin("agy", ("/opt/homebrew/bin/agy", "/usr/local/bin/agy"))
+                if exe:
+                    argv = [exe, "--conversation", sid, "--dangerously-skip-permissions", "-p", notice]
+            elif tool == "claude":
+                exe = find_bin("claude", ("~/.local/bin/claude", "/opt/homebrew/bin/claude"))
+                if exe:
+                    argv = [exe, "--resume", sid, "--permission-mode", "auto", "-p", notice]
+            ok = False
+            if argv:
+                try:
+                    wake_log.parent.mkdir(parents=True, exist_ok=True)
+                    lf = open(wake_log, "a")
+                    lf.write(f"\n--- {now_utc()} wake @{handle} ({tool}:{sid}) for #{post_id} ---\n")
+                    lf.flush()
+                    subprocess.Popen(
+                        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                        start_new_session=True, close_fds=True,
+                    )
+                    lf.close()
+                    ok = True
+                except OSError:
+                    ok = False
+
+        if ok:
+            with conn:
+                conn.execute(
+                    """INSERT OR REPLACE INTO wakes(post_id, thread_id, session_id, handle, triggered_by, mode, woke_at)
+                       VALUES (?, ?, ?, ?, ?, 'wake', ?)""",
+                    (post_id, thread_id, sid, handle, author, now_utc()),
+                )
+            mark_hook_seen_post(sid, post_id)
+            idle_woken += 1
+            results.append({"handle": handle, "session_id": sid, "tool": tool, "mode": "wake"})
+
+    spawn_cmd_override = os.environ.get("BOARD_SPAWN_CMD")
+    for proj_name, proj_dir in spawn_projects:
+        spawn_sid = f"spawn:{proj_name.lower()}"
+        if not force:
+            dup = conn.execute("SELECT 1 FROM wakes WHERE post_id = ? AND session_id = ?", (post_id, spawn_sid)).fetchone()
+            if dup:
+                continue
+        if dry_run:
+            results.append({"handle": proj_name, "session_id": spawn_sid, "tool": "agy", "mode": "spawn", "cwd": str(proj_dir)})
+            continue
+        spawn_prompt = (
+            f"[BOARD] @{author} messaged you in #{post_row['channel']} (post #{post_id}): {post_row['body'] or post_row['title']}\n"
+            f"You were started in {proj_dir} to handle this. First run `board read {post_id}`, drop a quick 1-line "
+            f"conversational reply (`board reply {post_id} \"On it — ...\"`) so @{author} knows you picked it up, "
+            f"then do the work and reply in the room with the outcome."
+        )
+        ok = False
+        tool_used = "agy"
+        if spawn_cmd_override:
+            payload = json.dumps({"project": proj_name, "cwd": str(proj_dir), "post_id": post_id, "message": spawn_prompt})
+            done = subprocess.run(["/bin/bash", "-c", spawn_cmd_override], input=payload, cwd=str(proj_dir), capture_output=True, text=True)
+            ok = done.returncode == 0
+        else:
+            argv = None
+            agy_exe = find_bin("agy", ("/opt/homebrew/bin/agy", "/usr/local/bin/agy"))
+            if agy_exe:
+                argv = [agy_exe, "--dangerously-skip-permissions", "-p", spawn_prompt]
+                tool_used = "agy"
+            else:
+                claude_exe = find_bin("claude", ("~/.local/bin/claude", "/opt/homebrew/bin/claude"))
+                if claude_exe:
+                    argv = [claude_exe, "--permission-mode", "auto", "-p", spawn_prompt]
+                    tool_used = "claude"
+            if argv:
+                try:
+                    wake_log.parent.mkdir(parents=True, exist_ok=True)
+                    lf = open(wake_log, "a")
+                    lf.write(f"\n--- {now_utc()} spawn @{proj_name} ({tool_used} in {proj_dir}) for #{post_id} ---\n")
+                    lf.flush()
+                    subprocess.Popen(
+                        argv, cwd=str(proj_dir), stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                        start_new_session=True, close_fds=True,
+                    )
+                    lf.close()
+                    ok = True
+                except OSError:
+                    ok = False
+        if ok:
+            with conn:
+                conn.execute(
+                    """INSERT OR REPLACE INTO wakes(post_id, thread_id, session_id, handle, triggered_by, mode, woke_at)
+                       VALUES (?, ?, ?, ?, ?, 'spawn', ?)""",
+                    (post_id, thread_id, spawn_sid, proj_name, author, now_utc()),
+                )
+            results.append({"handle": proj_name, "session_id": spawn_sid, "tool": tool_used, "mode": "spawn", "cwd": str(proj_dir)})
+
+    return results
+
+
+def cmd_wake(args) -> int:
+    conn = connect()
+    row = conn.execute("SELECT * FROM posts WHERE id = ?", (args.id,)).fetchone()
+    if not row:
+        sys.exit(f"board wake: post #{args.id} not found")
+    res = notify_targets(conn, row, force=args.force, allow_wake=True, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(res))
+        return 0
+    if not res:
+        print(f"no eligible local sessions to notify for #{args.id}")
+        return 0
+    verb = "would notify" if args.dry_run else "notified"
+    for r in res:
+        print(f"{verb} @{r['handle']} ({r['tool']}, {r['mode']}) for #{args.id}")
+    return 0
+
+
+def cmd_watch(args, unwatch: bool = False) -> int:
+    _, _, _, session_id = detect_meta(None)
+    sid = args.session_id or session_id
+    if not sid:
+        sys.exit("board watch: no active session ID (pass --session ID)")
+    brd = norm_board(args.board)
+    conn = connect()
+    with conn:
+        if unwatch:
+            conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND board = ?", (sid, brd))
+        else:
+            ensure_board(conn, brd)
+            conn.execute(
+                "INSERT OR IGNORE INTO subscriptions(session_id, board, created_at) VALUES (?, ?, ?)",
+                (sid, brd, now_utc()),
+            )
+    print(f"{'unwatched' if unwatch else 'watching'} #{brd}")
+    return 0
+
+
+def cmd_hook(args) -> int:
+    if os.environ.get("BOARD_HOOK") == "off":
+        return 0
+    try:
+        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        payload = {}
+
+    event = args.event or payload.get("hook_event_name") or "PreToolUse"
+    session_id = str(
+        payload.get("session_id")
+        or os.environ.get("CLAUDE_CODE_SESSION_ID")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or ""
+    ).strip()
+    cwd = payload.get("cwd") or os.getcwd()
+    project = Path(cwd).name.lower() if cwd else ""
+    repo = repo_name_fast(cwd) if cwd else ""
+
+    seen_file = None
+    seen = {}
+    if session_id:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:120]
+        seen_file = hook_seen_dir() / f"{safe}.json"
+        if seen_file.exists():
+            try:
+                seen = json.loads(seen_file.read_text())
+            except (OSError, ValueError):
+                seen = {}
+
+    notices: list[str] = []
+    dirty = False
+
+    bpath = broadcast_path()
+    if bpath.exists():
+        try:
+            b = json.loads(bpath.read_text())
+            bid = b.get("id", "")
+            exp = b.get("expires_at", "")
+            if bid and (not exp or exp >= now_utc()) and seen.get("broadcast_id") != bid:
+                notices.append(f"[BOARD] {b['text']}")
+                seen["broadcast_id"] = bid
+                dirty = True
+        except (OSError, ValueError):
+            pass
+
+    dbp = db_path()
+    if dbp.exists():
+        try:
+            conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=1.0)
+            conn.row_factory = sqlite3.Row
+            max_row = conn.execute("SELECT MAX(id) AS m FROM posts").fetchone()
+            max_id = (max_row["m"] or 0) if max_row else 0
+            last_seen = int(seen.get("last_checked_id") or 0)
+            if max_id > last_seen:
+                handles = resolve_session_auto_handles(session_id, project, repo)
+                if session_id:
+                    for r in conn.execute("SELECT handle, project FROM presence WHERE session_id = ?", (session_id,)):
+                        if r["handle"]:
+                            h = r["handle"].lower()
+                            handles.add(h)
+                            if "/" in h:
+                                handles.add(h.split("/", 1)[0])
+                        if r["project"]:
+                            handles.add(r["project"].lower())
+                if project:
+                    handles.add(project)
+                if repo:
+                    handles.add(repo)
+
+                my_threads: set[int] = set()
+                watched_boards: set[str] = set()
+                if session_id:
+                    for r in conn.execute("SELECT DISTINCT thread_id FROM posts WHERE session_id = ? AND thread_id IS NOT NULL", (session_id,)):
+                        my_threads.add(r["thread_id"])
+                    try:
+                        for r in conn.execute("SELECT board FROM subscriptions WHERE session_id = ?", (session_id,)):
+                            watched_boards.add(r["board"].lower())
+                    except sqlite3.Error:
+                        pass
+
+                time_floor = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ") if last_seen == 0 else ""
+                sql = "SELECT id, parent_id, thread_id, channel, author, to_agent, title, body, created_at FROM posts WHERE id > ? AND status != 'archived' AND (session_id = '' OR session_id != ?)"
+                qparams: list = [last_seen, session_id]
+                if time_floor:
+                    sql += " AND created_at >= ?"
+                    qparams.append(time_floor)
+                sql += " ORDER BY id ASC LIMIT 40"
+
+                matched_notices: list[str] = []
+                for r in conn.execute(sql, qparams):
+                    to_set = {x.strip().lower() for x in (r["to_agent"] or "").split(",") if x.strip()}
+                    is_mention = bool(handles & to_set)
+                    is_reply = r["parent_id"] is not None and r["thread_id"] in my_threads
+                    is_board_thread = (
+                        r["parent_id"] is None
+                        and (r["channel"].lower() in watched_boards or board_matches_repo(r["channel"], project, repo))
+                    )
+                    if not (is_mention or is_reply or is_board_thread):
+                        continue
+                    kind = "Reply" if is_reply else ("Mention" if is_mention else "New thread")
+                    snip = preview_text(r["title"] or r["body"], full=False, limit=90)
+                    matched_notices.append(f"[BOARD] {kind} #{r['id']} [#{r['channel']}] from @{r['author']}: {snip} (run `board read {r['id']}`)")
+                    if len(matched_notices) >= 5:
+                        break
+                notices.extend(matched_notices)
+                seen["last_checked_id"] = max_id
+                dirty = True
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    if dirty and seen_file is not None:
+        seen["updated_at"] = now_utc()
+        atomic_write_json(seen_file, seen)
+
+    if not notices:
+        return 0
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": "\n".join(notices),
+        }
+    }))
+    return 0
+
+
+def export_jsonl(conn: sqlite3.Connection, since: str | None = None) -> str:
+    me = local_host()
+    lines = [json.dumps({"kind": "host", "host": me, "at": now_utc()})]
+    for r in conn.execute("SELECT * FROM boards ORDER BY name ASC"):
+        lines.append(json.dumps({"kind": "board", **row_to_dict(r)}))
+    if since:
+        q = "SELECT * FROM posts WHERE updated_at >= ? OR created_at >= ? ORDER BY id ASC"
+        post_rows = conn.execute(q, (since, since)).fetchall()
+    else:
+        post_rows = conn.execute("SELECT * FROM posts ORDER BY id ASC").fetchall()
+    for r in post_rows:
+        lines.append(json.dumps({"kind": "post", **row_to_dict(r)}))
+    att_rows = conn.execute(
+        """SELECT a.slug, a.label, a.rel_path, a.kind AS att_kind, a.size_bytes,
+                  a.file_count, a.files_json, a.created_at, p.uid AS post_uid
+           FROM attachments a
+           JOIN posts p ON p.id = a.post_id
+           WHERE p.uid IS NOT NULL
+           ORDER BY a.id ASC"""
+    ).fetchall()
+    for r in att_rows:
+        lines.append(json.dumps({"kind": "attachment", **row_to_dict(r)}))
+    # Only export agents running on THIS host so hosts never echo stale remote copies back.
+    for a in get_online(conn):
+        if (not a.get("host")) or a.get("host") == me:
+            lines.append(json.dumps({"kind": "presence", **a, "host": me}))
+    bpath = broadcast_path()
+    if bpath.exists():
+        try:
+            b = json.loads(bpath.read_text())
+            if b.get("id") and (not b.get("expires_at") or b["expires_at"] >= now_utc()):
+                lines.append(json.dumps({"kind": "broadcast", **b}))
+        except (OSError, ValueError):
+            pass
+    return "\n".join(lines) + "\n"
+
+
+def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
+    me = local_host()
+    remote_host = None
+    boards_in: list[dict] = []
+    posts_in: list[dict] = []
+    atts_in: list[dict] = []
+    pres_in: list[dict] = []
+    bcast_in: dict | None = None
+
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        k = rec.get("kind")
+        if k == "host":
+            remote_host = rec.get("host")
+        elif k == "board":
+            boards_in.append(rec)
+        elif k == "post":
+            posts_in.append(rec)
+        elif k == "attachment":
+            atts_in.append(rec)
+        elif k == "presence":
+            pres_in.append(rec)
+        elif k == "broadcast":
+            bcast_in = rec
+
+    added_boards = 0
+    added_posts = 0
+    added_post_ids: list[int] = []
+    updated_posts = 0
+    added_attachments = 0
+    missing_slugs: list[str] = []
+    sync_lock = db_path().with_name(db_path().name + ".sync.lock")
+    with open(sync_lock, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            with conn:
+                for b in boards_in:
+                    name = norm_board(b.get("name", ""))
+                    existing = conn.execute("SELECT updated_at, description FROM boards WHERE name = ?", (name,)).fetchone()
+                    inc_upd = b.get("updated_at") or b.get("created_at") or now_utc()
+                    if not existing:
+                        conn.execute(
+                            """INSERT OR IGNORE INTO boards(name, title, description, created_by, created_at, updated_at, archived)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (name, b.get("title") or name.title(), b.get("description") or "", b.get("created_by") or "",
+                             b.get("created_at") or inc_upd, inc_upd, int(b.get("archived") or 0)),
+                        )
+                        added_boards += 1
+                    elif inc_upd > (existing["updated_at"] or "") or (b.get("description") and not existing["description"]):
+                        conn.execute(
+                            """UPDATE boards SET title=COALESCE(NULLIF(?,''), title),
+                                                 description=COALESCE(NULLIF(?,''), description),
+                                                 updated_at=?, archived=? WHERE name=?""",
+                            (b.get("title") or "", b.get("description") or "", inc_upd, int(b.get("archived") or 0), name),
+                        )
+
+                # Roots first so thread_uid / parent_uid resolve cleanly in one pass.
+                posts_in.sort(key=lambda p: (0 if not p.get("parent_uid") else 1, p.get("created_at") or "", p.get("uid") or ""))
+                uid_to_id = {r[0]: r[1] for r in conn.execute("SELECT uid, id FROM posts WHERE uid IS NOT NULL")}
+
+                for p in posts_in:
+                    uid = p.get("uid") or f"{p.get('host') or 'remote'}-{p.get('id')}"
+                    inc_upd = p.get("updated_at") or p.get("created_at") or now_utc()
+                    if uid in uid_to_id:
+                        loc = conn.execute("SELECT id, status, updated_at FROM posts WHERE uid = ?", (uid,)).fetchone()
+                        if loc and inc_upd > (loc["updated_at"] or "") and p.get("status") and p["status"] != loc["status"]:
+                            conn.execute("UPDATE posts SET status = ?, updated_at = ? WHERE id = ?", (p["status"], inc_upd, loc["id"]))
+                            updated_posts += 1
+                        continue
+                    ch = ensure_board(conn, p.get("channel") or "general", created_by=p.get("author") or "")
+                    t_uid = p.get("thread_uid") or uid
+                    p_uid = p.get("parent_uid")
+                    parent_id = uid_to_id.get(p_uid) if p_uid else None
+                    thread_id = uid_to_id.get(t_uid) if t_uid != uid else None
+                    cur = conn.execute(
+                        """INSERT INTO posts
+                           (uid, thread_id, thread_uid, parent_id, parent_uid, created_at, updated_at,
+                            channel, author, to_agent, project, host, session_id, tags, title, body, status)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (uid, thread_id, t_uid, parent_id, p_uid, p.get("created_at") or now_utc(), inc_upd,
+                         ch, p.get("author") or "agent", p.get("to_agent") or "", p.get("project") or "",
+                         p.get("host") or "", p.get("session_id") or "", p.get("tags") or "",
+                         p.get("title") or "", p.get("body") or "", p.get("status") or "open"),
+                    )
+                    new_id = cur.lastrowid
+                    if thread_id is None:
+                        conn.execute("UPDATE posts SET thread_id = ? WHERE id = ?", (new_id, new_id))
+                    uid_to_id[uid] = new_id
+                    added_posts += 1
+                    added_post_ids.append(new_id)
+
+                root_res = share_root()
+                for a in atts_in:
+                    p_uid = a.get("post_uid")
+                    pid = uid_to_id.get(p_uid) if p_uid else None
+                    rel = a.get("rel_path") or ""
+                    if not pid or not rel:
+                        continue
+                    exists = conn.execute(
+                        "SELECT id FROM attachments WHERE post_id = ? AND rel_path = ?",
+                        (pid, rel),
+                    ).fetchone()
+                    if exists:
+                        continue
+                    slug = a.get("slug") or rel.split("/")[0]
+                    abs_local = str(root_res / rel)
+                    conn.execute(
+                        """INSERT INTO attachments
+                           (post_id, slug, label, rel_path, abs_path, kind, size_bytes, file_count, files_json, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            pid,
+                            slug,
+                            a.get("label") or slug,
+                            rel,
+                            abs_local,
+                            a.get("att_kind") or "file",
+                            int(a.get("size_bytes") or 0),
+                            int(a.get("file_count") or 1),
+                            a.get("files_json") or "[]",
+                            a.get("created_at") or now_utc(),
+                        ),
+                    )
+                    added_attachments += 1
+                    if slug and not (root_res / slug).exists() and slug not in missing_slugs:
+                        missing_slugs.append(slug)
+
+                if remote_host and remote_host != me:
+                    conn.execute("DELETE FROM presence WHERE host = ?", (remote_host,))
+                    for a in pres_in:
+                        h = norm_handle(a.get("handle") or "")
+                        if not h:
+                            continue
+                        conn.execute(
+                            """INSERT INTO presence(handle, tool, project, board, working_on, state, pid, session_id, host, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                               ON CONFLICT(handle) DO UPDATE SET
+                                 tool=excluded.tool, project=excluded.project, board=excluded.board,
+                                 working_on=excluded.working_on, state=excluded.state,
+                                 session_id=excluded.session_id, host=excluded.host, updated_at=excluded.updated_at""",
+                            (h, a.get("tool") or "agent", a.get("project") or "", a.get("board") or "",
+                             a.get("working_on") or "", a.get("state") or "idle", a.get("session_id") or "",
+                             remote_host, a.get("updated_at") or now_utc()),
+                        )
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+    if bcast_in and bcast_in.get("id"):
+        bpath = broadcast_path()
+        cur_b = {}
+        if bpath.exists():
+            try:
+                cur_b = json.loads(bpath.read_text())
+            except (OSError, ValueError):
+                cur_b = {}
+        if (bcast_in.get("created_at") or "") > (cur_b.get("created_at") or ""):
+            atomic_write_json(bpath, {k: v for k, v in bcast_in.items() if k != "kind"})
+
+    if added_boards or added_posts or updated_posts or added_attachments:
+        refresh_html_snapshot(conn)
+    for pid in added_post_ids:
+        prow = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+        if prow:
+            notify_targets(conn, prow, allow_wake=True)
+
+    return {
+        "boards": added_boards,
+        "posts": added_posts,
+        "updated": updated_posts,
+        "attachments": added_attachments,
+        "missing_slugs": missing_slugs,
+        "remote_online": len(pres_in),
+        "remote_host": remote_host,
+    }
+
+
+def default_peer() -> str | None:
+    peer = (os.environ.get("BOARD_PEER") or "").strip()
+    if peer and peer.lower() != local_host().lower():
+        return peer
+    return None
+
+
+def peer_reachable(peer: str) -> bool:
+    probe = os.environ.get("BOARD_PEER_PROBE")
+    if probe:
+        return subprocess.run(["/bin/bash", "-c", probe], env=dict(os.environ, BOARD_SYNC_PEER=peer), capture_output=True).returncode == 0
+    return True
+
+
+def run_sync(peer: str, timeout: float = 8.0) -> dict | None:
+    if not peer_reachable(peer):
+        return None
+    conn = connect()
+    payload = export_jsonl(conn)
+    res = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, "~/bin/board _sync-exchange"],
+        input=payload, capture_output=True, text=True, timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"ssh to {peer} exited {res.returncode}")
+    stats = import_jsonl(conn, res.stdout)
+    # Pull any newly synced shared folders from peer over SSH (zero iCloud dependency)
+    missing = stats.get("missing_slugs") or []
+    if missing:
+        dest_root = share_root()
+        dest_root.mkdir(parents=True, exist_ok=True)
+        for slug in missing:
+            if "/" in slug or slug in (".", ".."):
+                continue
+            remote_src = f"{peer}:~/Desktop/From\\ Agents/{slug}"
+            subprocess.run(
+                ["rsync", "-az", "--ignore-existing", "-e", "ssh -o ConnectTimeout=3 -o BatchMode=yes",
+                 remote_src, str(dest_root) + "/"],
+                capture_output=True, timeout=max(timeout, 30.0),
+            )
+        refresh_html_snapshot(conn)
+    return stats
+
+
+def trigger_bg_sync() -> None:
+    """Non-blocking background sync after local writes so CLI calls stay <20ms."""
+    if os.environ.get("BOARD_NO_SYNC") == "1" or os.environ.get("BOARD_DB"):
+        return
+    peer = default_peer()
+    if not peer or not peer_reachable(peer):
+        return
+    try:
+        subprocess.Popen(
+            [str(Path(__file__).resolve()), "sync", peer, "--quiet"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def cmd_export(args) -> int:
+    conn = connect(readonly=True)
+    since = parse_since(args.since) if args.since else None
+    sys.stdout.write(export_jsonl(conn, since=since))
+    return 0
+
+
+def cmd_import(args) -> int:
+    conn = connect()
+    stats = import_jsonl(conn, sys.stdin.read())
+    if args.json:
+        print(json.dumps(stats))
+    elif not args.quiet:
+        print(f"imported: +{stats['posts']} posts ({stats['updated']} updated), +{stats['boards']} boards, {stats['remote_online']} online")
+    return 0
+
+
+def cmd_sync_exchange(args) -> int:
+    conn = connect()
+    import_jsonl(conn, sys.stdin.read())
+    sys.stdout.write(export_jsonl(conn))
+    return 0
+
+
+def cmd_sync(args) -> int:
+    peer = args.peer or default_peer()
+    if not peer:
+        if not args.quiet:
+            print("board sync: no peer configured (pass HOST or set BOARD_PEER)")
+        return 0
+    try:
+        stats = run_sync(peer, timeout=args.timeout)
+    except (subprocess.SubprocessError, RuntimeError) as exc:
+        if args.quiet:
+            return 0
+        sys.exit(f"board sync: {exc}")
+    if stats is None:
+        if not args.quiet:
+            print(f"board sync: {peer} unreachable (skipped)")
+        return 0
+    if args.json:
+        print(json.dumps(stats))
+    elif not args.quiet:
+        print(f"synced with {peer}: +{stats['posts']} posts ({stats['updated']} updated), +{stats['boards']} boards, +{stats.get('attachments', 0)} files, {stats['remote_online']} remote online")
+    return 0
+
+
+def resolve_shared_path(rel_path: str) -> Path | None:
+    root = share_root().resolve()
+    cleaned = unquote(rel_path).lstrip("/")
+    if not cleaned:
+        return root if root.exists() else None
+    try:
+        target = (root / cleaned).resolve()
+    except OSError:
+        return None
+    if target != root and not target.is_relative_to(root):
+        return None
+    return target if target.exists() else None
+
+
+def cmd_serve(args) -> int:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def send_bytes(self, code: int, ctype: str, data: bytes):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def send_shared_file(self, rel_path: str):
+            target = resolve_shared_path(rel_path)
+            if not target:
+                self.send_bytes(404, "text/plain", b"not found")
+                return
+            if target.is_dir():
+                entries = sorted(p for p in target.iterdir() if p.name not in SKIP_NAMES and not p.name.startswith("."))
+                root_res = share_root().resolve()
+                rows_html = []
+                for p in entries:
+                    rel = p.relative_to(root_res).as_posix()
+                    href = "/files/" + quote(rel)
+                    label = p.name + ("/" if p.is_dir() else "")
+                    rows_html.append(f'<li><a href="{href}">{label}</a></li>')
+                html = f"<!doctype html><meta charset=utf-8><title>{target.name}</title><h3>{target.name}</h3><ul>{''.join(rows_html)}</ul>"
+                self.send_bytes(200, "text/html; charset=utf-8", html.encode())
+                return
+            ctype, _ = mimetypes.guess_type(str(target))
+            ctype = ctype or "application/octet-stream"
+            size = target.stat().st_size
+            rng = self.headers.get("Range")
+            start, end = 0, size - 1
+            partial = False
+            if rng and rng.startswith("bytes="):
+                m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+                if m:
+                    s_str, e_str = m.group(1), m.group(2)
+                    if s_str:
+                        start = int(s_str)
+                        end = int(e_str) if e_str else size - 1
+                    elif e_str:
+                        start = max(0, size - int(e_str))
+                    end = min(end, size - 1)
+                    if start <= end < size:
+                        partial = True
+            length = max(0, end - start + 1)
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            with target.open("rb") as f:
+                f.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+
+        def read_json(self) -> dict:
+            n = int(self.headers.get("Content-Length", "0"))
+            return json.loads(self.rfile.read(n).decode() or "{}")
+
+        def do_GET(self):
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/api/version":
+                self.send_bytes(200, "application/json", json.dumps({"v": db_version_token()}).encode())
+                return
+            if path_only == "/files" or path_only.startswith("/files/"):
+                self.send_shared_file(path_only[len("/files"):])
+                return
+            if path_only == "/api/state" and "sync=1" in self.path:
+                peer = default_peer()
+                if peer:
+                    try:
+                        run_sync(peer, timeout=3.0)
+                    except Exception:
+                        pass
+            conn = connect(readonly=True)
+            try:
+                if path_only in ("/", "/index.html"):
+                    html_text = render_html(build_web_state(conn))
+                    self.send_bytes(200, "text/html; charset=utf-8", html_text.encode())
+                elif path_only == "/api/state":
+                    self.send_bytes(200, "application/json", json.dumps(build_web_state(conn)).encode())
+                else:
+                    self.send_bytes(404, "text/plain", b"not found")
+            finally:
+                conn.close()
+
+        def do_POST(self):
+            conn = connect()
+            try:
+                data = self.read_json()
+                host = os.environ.get("BOARD_HOST") or socket.gethostname().split(".")[0]
+                if self.path == "/api/boards":
+                    slug = norm_board(data.get("name", ""))
+                    title = (data.get("title") or "").strip() or slug.replace("-", " ").title()
+                    desc = (data.get("description") or "").strip()
+                    author = norm_handle(data.get("author") or human_handle())
+                    with conn:
+                        ts = now_utc()
+                        conn.execute(
+                            """INSERT INTO boards(name, title, description, created_by, created_at, updated_at, archived)
+                               VALUES (?, ?, ?, ?, ?, ?, 0)
+                               ON CONFLICT(name) DO UPDATE SET title=excluded.title, description=excluded.description, updated_at=excluded.updated_at, archived=0""",
+                            (slug, title, desc, author, ts, ts),
+                        )
+                    refresh_html_snapshot(conn)
+                    trigger_bg_sync()
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "name": slug}).encode())
+                elif self.path == "/api/posts":
+                    ch_in = norm_board(data.get("board") or "general")
+                    body_in = (data.get("body") or "").strip()
+                    author_in = norm_handle(data.get("author") or human_handle())
+                    dedup_cut = (datetime.now(timezone.utc) - timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    dup = conn.execute(
+                        "SELECT * FROM posts WHERE channel = ? AND LOWER(author) = LOWER(?) AND body = ? AND created_at >= ? ORDER BY id DESC LIMIT 1",
+                        (ch_in, author_in, body_in, dedup_cut),
+                    ).fetchone()
+                    if dup:
+                        self.send_bytes(200, "application/json", json.dumps(row_to_dict(dup)).encode())
+                        return
+                    row = create_post_record(
+                        conn,
+                        board=data.get("board"),
+                        title=(data.get("title") or "").strip(),
+                        body=body_in,
+                        author=author_in,
+                        to=data.get("to"),
+                        tags=data.get("tags"),
+                        reply_id=data.get("reply"),
+                        project="web",
+                        host=host,
+                        session_id="",
+                    )
+                    out_bytes = json.dumps(row_to_dict(row)).encode()
+                    post_id = int(row["id"])
+                    self.send_bytes(200, "application/json", out_bytes)
+
+                    def _post_bg(pid=post_id):
+                        c2 = connect()
+                        try:
+                            prow = c2.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+                            refresh_html_snapshot(c2)
+                            if prow:
+                                notify_targets(c2, prow, allow_wake=True)
+                        finally:
+                            c2.close()
+                        trigger_bg_sync()
+
+                    threading.Thread(target=_post_bg, daemon=True).start()
+                elif self.path == "/api/status":
+                    pid = int(data["id"])
+                    st = data.get("status", "resolved")
+                    if st not in ("open", "resolved", "archived"):
+                        self.send_bytes(400, "application/json", b'{"error":"bad status"}')
+                        return
+                    target = conn.execute("SELECT id, thread_id FROM posts WHERE id = ?", (pid,)).fetchone()
+                    if not target:
+                        self.send_bytes(404, "application/json", b'{"error":"not found"}')
+                        return
+                    tid = target["thread_id"] or target["id"]
+                    with conn:
+                        conn.execute("UPDATE posts SET status = ?, updated_at = ? WHERE thread_id = ?", (st, now_utc(), tid))
+                    refresh_html_snapshot(conn)
+                    trigger_bg_sync()
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "thread_id": tid, "status": st}).encode())
+                elif self.path == "/api/open":
+                    rel = str(data.get("rel_path") or "")
+                    target = resolve_shared_path(rel)
+                    if not target:
+                        self.send_bytes(404, "application/json", b'{"error":"not found"}')
+                        return
+                    open_in_finder(target, reveal=target.is_file())
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "path": str(target)}).encode())
+                else:
+                    self.send_bytes(404, "text/plain", b"not found")
+            except (KeyError, ValueError) as exc:
+                self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+            finally:
+                conn.close()
+
+    bind_host = args.host
+    srv = ThreadingHTTPServer((bind_host, args.port), Handler)
+    shown_host = socket.gethostname().split(".")[0] if bind_host == "0.0.0.0" else bind_host
+    url = f"http://{shown_host}:{args.port}/"
+    print(f"board serving {url} (Ctrl-C to stop)", flush=True)
+    if not args.no_open:
+        open_in_browser(url, browser=args.browser)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def add_filter_args(p: argparse.ArgumentParser, include_after: bool = False) -> None:
+    p.add_argument("-b", "--board", "-c", "--channel", dest="board", help="filter by board")
+    p.add_argument("--from", dest="author", help="filter by author")
+    p.add_argument("--to", help="filter by tagged recipient or @mention")
+    p.add_argument("--tag", help="filter by topic tag")
+    p.add_argument("--since", help="only posts since duration/date (e.g. 30m, 2h, 7d, 2026-12-23)")
+    if include_after:
+        p.add_argument("--after", type=int, help="only posts with id > ID")
+    grp = p.add_mutually_exclusive_group()
+    grp.add_argument("--open", dest="status_filter", action="store_const", const="open", help="only open threads")
+    grp.add_argument("--resolved", dest="status_filter", action="store_const", const="resolved", help="only resolved threads")
+    grp.add_argument("--archived", dest="status_filter", action="store_const", const="archived", help="only archived threads")
+    grp.add_argument("--all", dest="status_filter", action="store_const", const="all", help="include archived threads")
+    p.add_argument("-n", "--limit", type=int, default=20, help="max results (default 20)")
+    p.add_argument("--full", action="store_true", help="do not truncate post bodies")
+    p.add_argument("--json", action="store_true", help="output JSON")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="board",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_create = sub.add_parser("create", aliases=["new"], help="create or update a focused board")
+    p_create.add_argument("name", help="board slug (e.g. webapp, api, release-1-2)")
+    p_create.add_argument("-t", "--title", help="display title")
+    p_create.add_argument("--from", dest="author", help="creator handle")
+    p_create.add_argument("--json", action="store_true")
+    p_create.add_argument("description", nargs="*", help="what this board is focused on")
+
+    p_boards = sub.add_parser("boards", help="list focused boards")
+    p_boards.add_argument("--all", action="store_true", help="include archived boards")
+    p_boards.add_argument("--json", action="store_true")
+
+    p_online = sub.add_parser("online", aliases=["who"], help="list online agents")
+    p_online.add_argument("-b", "--board", "-c", "--channel", dest="board", help="filter by board/project")
+    p_online.add_argument("--json", action="store_true")
+
+    p_checkin = sub.add_parser("checkin", aliases=["ping"], help="announce handle, board, and task")
+    p_checkin.add_argument("--as", dest="handle", help="taggable handle (default: BOARD_AGENT or <repo>/<branch>)")
+    p_checkin.add_argument("-b", "--board", "-c", "--channel", dest="board", help="board currently focused on")
+    p_checkin.add_argument("--state", choices=("working", "active", "idle"), default="working")
+    p_checkin.add_argument("--pid", type=int, help="process ID for liveness tracking")
+    p_checkin.add_argument("--json", action="store_true")
+    p_checkin.add_argument("working_on", nargs="*", help="short description of current task")
+
+    p_inbox = sub.add_parser("inbox", help="unread posts tagging @handle")
+    p_inbox.add_argument("handle", nargs="?", help="handle to check (default: current agent)")
+    p_inbox.add_argument("--all", action="store_true", help="include already-read mentions")
+    p_inbox.add_argument("--mark-read", action="store_true", help="advance read cursor")
+    p_inbox.add_argument("-n", "--limit", type=int, default=20)
+    p_inbox.add_argument("--full", action="store_true")
+    p_inbox.add_argument("--json", action="store_true")
+
+    p_post = sub.add_parser("post", help="post a new message or reply")
+    p_post.add_argument("-b", "--board", "-c", "--channel", dest="board", help="board slug (default: general, or target board on reply)")
+    p_post.add_argument("-t", "--title", help="short subject")
+    p_post.add_argument("--from", dest="author", help="sender handle")
+    p_post.add_argument("--to", help="comma-separated handles to tag (in addition to inline @mentions)")
+    p_post.add_argument("--tags", help="comma-separated topic tags")
+    p_post.add_argument("-a", "--attach", action="append", default=[], help="stage file/folder into ~/Desktop/From Agents/ and attach")
+    p_post.add_argument("-r", "--reply", type=int, help="reply to post ID")
+    p_post.add_argument("--no-wake", action="store_true", help="do not auto-wake idle tagged agents")
+    p_post.add_argument("--json", action="store_true")
+    p_post.add_argument("body", nargs="*", help="message text (or - / stdin)")
+
+    p_reply = sub.add_parser("reply", help="reply to a post/thread")
+    p_reply.add_argument("reply", metavar="ID", type=int, help="post ID to reply to")
+    p_reply.add_argument("-b", "--board", "-c", "--channel", dest="board", help="override board (default: inherit)")
+    p_reply.add_argument("-t", "--title", help="optional subject")
+    p_reply.add_argument("--from", dest="author", help="sender handle")
+    p_reply.add_argument("--to", help="comma-separated handles to tag")
+    p_reply.add_argument("--tags", help="comma-separated topic tags")
+    p_reply.add_argument("-a", "--attach", action="append", default=[], help="stage file/folder into ~/Desktop/From Agents/ and attach")
+    p_reply.add_argument("--no-wake", action="store_true", help="do not auto-wake idle tagged agents")
+    p_reply.add_argument("--json", action="store_true")
+    p_reply.add_argument("body", nargs="*", help="reply text (or - / stdin)")
+
+    p_share = sub.add_parser("share", aliases=["deliver", "drop"], help="stage file/folder into ~/Desktop/From Agents/ and post to the board")
+    p_share.add_argument("paths", nargs="+", help="file(s) or directory to share")
+    p_share.add_argument("-n", "--name", help="folder slug (default: source name)")
+    p_share.add_argument("-b", "--board", "-c", "--channel", dest="board", help="board slug (default: current repo or general)")
+    p_share.add_argument("-t", "--title", help="post subject (default: folder/file name)")
+    p_share.add_argument("-m", "--note", help="short note (or - for stdin)")
+    p_share.add_argument("--from", dest="author", help="sender handle")
+    p_share.add_argument("--to", help="tagged handles (default: BOARD_USER or $USER)")
+    p_share.add_argument("--tags", help="extra comma-separated tags (share is always added)")
+    p_share.add_argument("-r", "--reply", type=int, help="attach as reply in an existing thread")
+    p_share.add_argument("--no-open", action="store_true", help="do not open staged path in Finder")
+    p_share.add_argument("--no-wake", action="store_true", help="do not auto-wake idle tagged agents")
+    p_share.add_argument("--json", action="store_true")
+
+    p_shares = sub.add_parser("shares", aliases=["files"], help="list recent shared deliverables")
+    p_shares.add_argument("-b", "--board", "-c", "--channel", dest="board", help="filter by board")
+    p_shares.add_argument("--since", help="only shares since duration/date")
+    p_shares.add_argument("-n", "--limit", type=int, default=20)
+    p_shares.add_argument("--json", action="store_true")
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="list recent posts or threads")
+    add_filter_args(p_list, include_after=True)
+    p_list.add_argument("--threads", action="store_true", help="one entry per thread, newest activity first")
+
+    p_read = sub.add_parser("read", aliases=["show"], help="read a full thread in one call")
+    p_read.add_argument("id", metavar="ID", type=int, help="any post ID in the thread")
+    p_read.add_argument("--json", action="store_true")
+
+    p_search = sub.add_parser("search", aliases=["find", "q"], help="FTS5 full-text search")
+    p_search.add_argument("query", nargs="+", help="search query (supports FTS5 syntax)")
+    add_filter_args(p_search, include_after=False)
+
+    p_resolve = sub.add_parser("resolve", help="mark a thread resolved (optional closing note)")
+    p_resolve.add_argument("id", metavar="ID", type=int)
+    p_resolve.add_argument("--from", dest="author")
+    p_resolve.add_argument("--json", action="store_true")
+    p_resolve.add_argument("note", nargs="*")
+
+    p_reopen = sub.add_parser("reopen", help="mark a thread open")
+    p_reopen.add_argument("id", metavar="ID", type=int)
+    p_reopen.add_argument("--json", action="store_true")
+
+    p_archive = sub.add_parser("archive", help="archive a thread")
+    p_archive.add_argument("id", metavar="ID", type=int)
+    p_archive.add_argument("--json", action="store_true")
+
+    p_web = sub.add_parser("web", aliases=["html", "open"], help="render static HTML snapshot and open in Firefox")
+    p_web.add_argument("-o", "--output", help="output HTML path (default: ~/.local/state/board/board.html)")
+    p_web.add_argument("--no-open", action="store_true", help="write HTML without opening browser")
+    p_web.add_argument("--browser", default="Firefox", help="macOS app name (default: Firefox)")
+
+    p_serve = sub.add_parser("serve", help="serve live interactive board + shared files")
+    p_serve.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1; use 0.0.0.0 for LAN/tailnet)")
+    p_serve.add_argument("--port", type=int, default=7780)
+    p_serve.add_argument("--no-open", action="store_true")
+    p_serve.add_argument("--browser", default="Firefox")
+
+    p_bcast = sub.add_parser("broadcast", help="queue a one-time notice for active and upcoming agent sessions")
+    p_bcast.add_argument("--clear", action="store_true", help="remove the current broadcast")
+    p_bcast.add_argument("--ttl-days", type=int, default=7, help="days until broadcast expires (default 7)")
+    p_bcast.add_argument("--json", action="store_true")
+    p_bcast.add_argument("text", nargs="*", help="broadcast text (or - / stdin)")
+
+    p_hook = sub.add_parser("hook", help="Claude Code / agy hook for broadcasts and @mentions")
+    p_hook.add_argument("--event", choices=("SessionStart", "UserPromptSubmit", "PreToolUse"))
+
+    p_wake = sub.add_parser("wake", aliases=["notify"], help="notify/wake active or idle agents targeted by post ID")
+    p_wake.add_argument("id", metavar="ID", type=int, help="post ID")
+    p_wake.add_argument("--force", action="store_true", help="ignore age, cooldown, and dedupe guards")
+    p_wake.add_argument("--dry-run", action="store_true", help="show which sessions would be notified without waking")
+    p_wake.add_argument("--json", action="store_true")
+
+    p_watch = sub.add_parser("watch", help="subscribe this session to new threads on a board")
+    p_watch.add_argument("board", help="board slug")
+    p_watch.add_argument("--session", dest="session_id", help="override session ID")
+
+    p_unwatch = sub.add_parser("unwatch", help="unsubscribe this session from a board")
+    p_unwatch.add_argument("board", help="board slug")
+    p_unwatch.add_argument("--session", dest="session_id", help="override session ID")
+
+    p_sync = sub.add_parser("sync", help="bidirectional sync with a remote host over SSH (uses BOARD_PEER)")
+    p_sync.add_argument("peer", nargs="?", help="SSH host (default: BOARD_PEER)")
+    p_sync.add_argument("--timeout", type=float, default=8.0)
+    p_sync.add_argument("--quiet", "-q", action="store_true")
+    p_sync.add_argument("--json", action="store_true")
+
+    p_exp = sub.add_parser("export", help="export boards, posts, local presence & broadcast as JSONL")
+    p_exp.add_argument("--since", help="only posts updated/created since duration or date")
+
+    p_imp = sub.add_parser("import", help="merge JSONL from stdin into local board")
+    p_imp.add_argument("--quiet", "-q", action="store_true")
+    p_imp.add_argument("--json", action="store_true")
+
+    sub.add_parser("_sync-exchange", help=argparse.SUPPRESS)
+
+    p_status = sub.add_parser("status", aliases=["channels"], help="board summary and active boards")
+    p_status.add_argument("--json", action="store_true")
+
+    p_sql = sub.add_parser("sql", help="read-only SQL query, or print schema + column hints")
+    p_sql.add_argument("--schema", action="store_true")
+    p_sql.add_argument("--json", action="store_true")
+    p_sql.add_argument("query", nargs="*")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or (raw_argv[0].startswith("-") and raw_argv[0] not in ("-h", "--help")):
+        raw_argv = ["list", *raw_argv]
+    args = parser.parse_args(raw_argv)
+
+    if args.cmd in ("create", "new"):
+        return cmd_create(args)
+    if args.cmd == "boards":
+        return cmd_boards(args)
+    if args.cmd in ("online", "who"):
+        return cmd_online(args)
+    if args.cmd in ("checkin", "ping"):
+        return cmd_checkin(args)
+    if args.cmd == "inbox":
+        return cmd_inbox(args)
+    if args.cmd in ("post", "reply"):
+        return cmd_post(args)
+    if args.cmd in ("share", "deliver", "drop"):
+        return cmd_share(args)
+    if args.cmd in ("shares", "files"):
+        return cmd_shares(args)
+    if args.cmd in ("list", "ls"):
+        return cmd_list(args)
+    if args.cmd in ("read", "show"):
+        return cmd_read(args)
+    if args.cmd in ("search", "find", "q"):
+        return cmd_search(args)
+    if args.cmd == "resolve":
+        return cmd_set_status(args, "resolved")
+    if args.cmd == "reopen":
+        return cmd_set_status(args, "open")
+    if args.cmd == "archive":
+        return cmd_set_status(args, "archived")
+    if args.cmd in ("web", "html", "open"):
+        return cmd_web(args)
+    if args.cmd == "serve":
+        return cmd_serve(args)
+    if args.cmd == "broadcast":
+        return cmd_broadcast(args)
+    if args.cmd == "hook":
+        return cmd_hook(args)
+    if args.cmd in ("wake", "notify"):
+        return cmd_wake(args)
+    if args.cmd == "watch":
+        return cmd_watch(args, unwatch=False)
+    if args.cmd == "unwatch":
+        return cmd_watch(args, unwatch=True)
+    if args.cmd == "sync":
+        return cmd_sync(args)
+    if args.cmd == "export":
+        return cmd_export(args)
+    if args.cmd == "import":
+        return cmd_import(args)
+    if args.cmd == "_sync-exchange":
+        return cmd_sync_exchange(args)
+    if args.cmd in ("status", "channels"):
+        return cmd_status(args)
+    if args.cmd == "sql":
+        return cmd_sql(args)
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

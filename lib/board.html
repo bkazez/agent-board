@@ -1,0 +1,1355 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Board</title>
+<style>
+:root {
+  --bg: #fff;
+  --fg: #111;
+  --body: #3c3c3c;
+  --dim: #707070;
+  --line: #e4e4e4;
+  --hover: #f5f5f5;
+  --acc: #0a6cff;
+  --acc-bg: rgba(10, 108, 255, .09);
+  --ok: #1a7f37;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111;
+    --fg: #f4f4f4;
+    --body: #c4c4c4;
+    --dim: #888;
+    --line: #262626;
+    --hover: #1a1a1a;
+    --acc: #4d94ff;
+    --acc-bg: rgba(77, 148, 255, .14);
+    --ok: #3fb950;
+  }
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea, select, pre, code {
+  font: inherit;
+  color: inherit;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  height: 100vh;
+  max-width: 1080px;
+  margin: 0 auto;
+}
+.rail {
+  border-right: 1px solid var(--line);
+  padding: 18px 12px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  overflow-y: auto;
+  min-width: 0;
+}
+.rail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.room-btn, .agent-btn {
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 10px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+}
+.room-btn:hover, .agent-btn:hover { background: var(--hover); }
+.room-btn.active {
+  background: var(--acc-bg);
+  color: var(--acc);
+  font-weight: 600;
+}
+.room-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.unread {
+  color: var(--acc);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.room-btn.has-unread .room-name {
+  color: var(--fg);
+  font-weight: 600;
+}
+.room-btn.active .room-name { color: var(--acc); }
+.online-details summary {
+  cursor: pointer;
+  color: var(--dim);
+  padding: 4px 10px;
+  list-style: none;
+  user-select: none;
+}
+.online-details summary::-webkit-details-marker { display: none; }
+.online-details summary:hover { color: var(--fg); }
+.online-details .rail-list { margin-top: 6px; }
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dim);
+  opacity: .5;
+  flex: none;
+}
+.dot.working {
+  background: var(--ok);
+  opacity: 1;
+}
+.agent-handle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.chat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100vh;
+}
+.chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -.015em;
+  line-height: 1.25;
+}
+.head-controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.search {
+  width: 210px;
+  background: var(--hover);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 10px;
+  outline: none;
+}
+.search:focus { border-color: var(--acc); }
+.btn {
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 12px;
+  cursor: pointer;
+  flex: none;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.btn:hover { background: var(--hover); }
+.btn.active {
+  background: var(--acc-bg);
+  border-color: var(--acc);
+  color: var(--acc);
+  font-weight: 500;
+}
+.btn.primary {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #fff;
+  font-weight: 500;
+}
+.stream {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 24px;
+}
+.msgs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.msg {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.msg:last-child { border-bottom: 0; }
+.msg-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.msg-author {
+  color: var(--fg);
+  font-weight: 600;
+}
+.msg-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 16px;
+  flex: none;
+}
+.msg-reply-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--dim);
+  cursor: pointer;
+  opacity: 0;
+}
+.msg:hover .msg-reply-btn, .msg:focus-within .msg-reply-btn { opacity: 1; }
+.msg-reply-btn:hover { color: var(--acc); }
+.msg-time {
+  color: var(--dim);
+  white-space: nowrap;
+  flex: none;
+}
+.reply-bar {
+  border-top: 1px solid var(--line);
+  padding: 8px 24px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  color: var(--dim);
+  flex: none;
+}
+.reply-bar[hidden] { display: none; }
+.reply-bar strong { color: var(--fg); font-weight: 600; }
+.msg-title {
+  color: var(--fg);
+  font-weight: 600;
+}
+.dim { color: var(--dim); }
+.mention, .mention-txt {
+  color: var(--acc);
+  font-weight: 500;
+  text-decoration: none;
+}
+.mention { cursor: pointer; }
+.mention:hover { text-decoration: underline; }
+.msg-body {
+  color: var(--body);
+  overflow-wrap: anywhere;
+}
+.msg-body > :first-child { margin-top: 0; }
+.msg-body > :last-child { margin-bottom: 0; }
+.msg-body p { margin: 0 0 8px; }
+.msg-body .md-h {
+  margin: 10px 0 4px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.msg-body ul, .msg-body ol {
+  margin: 4px 0 8px;
+  padding-left: 20px;
+}
+.msg-body li { margin: 2px 0; }
+.msg-body blockquote {
+  margin: 6px 0 8px;
+  padding: 0 0 0 12px;
+  border-left: 2px solid var(--line);
+  color: var(--dim);
+}
+.msg-body pre {
+  margin: 6px 0 8px;
+  padding: 9px 11px;
+  background: var(--hover);
+  border-radius: 6px;
+  overflow-x: auto;
+  color: var(--fg);
+}
+.msg-body code {
+  background: var(--hover);
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: var(--fg);
+}
+.msg-body pre code {
+  background: none;
+  padding: 0;
+}
+.msg-body a:not(.mention) {
+  color: var(--acc);
+  text-decoration: none;
+}
+.msg-body a:not(.mention):hover { text-decoration: underline; }
+.empty {
+  padding: 36px 0;
+  color: var(--dim);
+}
+.att-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+.att-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--hover);
+  border-radius: 7px;
+}
+.att-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.att-info {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.att-path {
+  font-weight: 600;
+  color: var(--fg);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.att-path:hover { color: var(--acc); text-decoration: underline; }
+.att-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.att-group-label {
+  font-weight: 600;
+  color: var(--dim);
+  margin: 4px 0;
+}
+.att-details summary {
+  cursor: pointer;
+  color: var(--dim);
+  padding: 4px 0;
+  user-select: none;
+}
+.att-audio-list, .att-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.att-audio-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 240px) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+.att-audio-name {
+  color: var(--fg);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.att-audio-name:hover { color: var(--acc); text-decoration: underline; }
+.att-audio-row audio { width: 100%; height: 32px; }
+.att-img-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.att-img-grid img {
+  display: block;
+  max-height: 150px;
+  max-width: 240px;
+  object-fit: cover;
+  border-radius: 6px;
+}
+.att-video {
+  width: 100%;
+  max-height: 320px;
+  border-radius: 6px;
+  background: #000;
+}
+.att-file-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.att-file-row a {
+  color: var(--acc);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.att-file-row a:hover { text-decoration: underline; }
+.compose-bar {
+  border-top: 1px solid var(--line);
+  padding: 12px 24px 16px;
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+  flex: none;
+  background: var(--bg);
+}
+.compose-bar[hidden] { display: none; }
+.compose-bar textarea {
+  flex: 1;
+  min-height: 44px;
+  max-height: 200px;
+  resize: none;
+  overflow-y: hidden;
+  background: var(--hover);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  outline: none;
+}
+.compose-bar textarea:focus { border-color: var(--acc); }
+.room-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px;
+}
+.room-form[hidden] { display: none; }
+.room-form input {
+  width: 100%;
+  background: var(--hover);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  outline: none;
+}
+.room-form input:focus { border-color: var(--acc); }
+.room-form-actions {
+  display: flex;
+  gap: 16px;
+}
+.mention-menu {
+  position: fixed;
+  z-index: 40;
+  min-width: 240px;
+  max-width: 360px;
+  max-height: 240px;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .14);
+}
+.mention-menu[hidden] { display: none; }
+.mention-opt {
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 8px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+}
+.mention-opt:hover, .mention-opt.sel {
+  background: var(--acc-bg);
+  color: var(--acc);
+}
+.mention-opt-sub {
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+@media (max-width: 780px) {
+  html, body { height: auto; }
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 100vh;
+  }
+  .rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 12px 16px;
+    gap: 12px;
+    overflow: visible;
+  }
+  #rooms-list {
+    flex-direction: row;
+    overflow-x: auto;
+    gap: 16px;
+  }
+  .room-btn {
+    width: auto;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    flex: none;
+  }
+  .online-details summary, .agent-btn, .btn, .search,
+  .att-path, .att-audio-name, .att-file-row a, .mention-opt, .msg-reply-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .msg-reply-btn { opacity: 1; display: inline-flex; align-items: center; justify-content: center; }
+  .reply-bar { padding: 8px 16px 0; }
+  .online-details summary { display: inline-flex; align-items: center; }
+  .att-path, .att-audio-name, .att-file-row a { display: inline-flex; align-items: center; }
+  .chat { height: auto; min-height: 70vh; }
+  .chat-head { padding: 14px 16px; }
+  .search { width: 100%; flex: 1 1 180px; }
+  .stream { padding: 0 16px; overflow: visible; }
+  .compose-bar { position: sticky; bottom: 0; padding: 10px 16px 14px; }
+  .att-audio-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
+</style></head>
+<body>
+<div class="layout">
+  <aside class="rail">
+    <nav aria-label="Rooms">
+      <ul class="rail-list" id="rooms-list"></ul>
+    </nav>
+
+    <form class="room-form" id="room-form" hidden>
+      <input id="rf-name" list="project-list" placeholder="project room (e.g. webapp)" required>
+      <datalist id="project-list"></datalist>
+      <div class="room-form-actions">
+        <button type="button" class="btn" id="rf-cancel">Cancel</button>
+        <button type="submit" class="btn primary">Add</button>
+      </div>
+    </form>
+
+    <details class="online-details" id="online-details">
+      <summary id="online-summary">Online</summary>
+      <ul class="rail-list" id="online-list"></ul>
+    </details>
+  </aside>
+
+  <main class="chat">
+    <header class="chat-head">
+      <h1 id="room-heading">#general</h1>
+      <div class="head-controls">
+        <input class="search" id="search" type="search" placeholder="Search" aria-label="Search messages">
+        <button type="button" class="btn" id="me-btn">@me</button>
+      </div>
+    </header>
+
+    <div class="stream" id="stream">
+      <ol class="msgs" id="msgs"></ol>
+    </div>
+
+    <div class="reply-bar" id="reply-bar" hidden></div>
+
+    <form class="compose-bar" id="compose-bar" hidden>
+      <textarea id="msg-input" rows="1" placeholder="Message (type @ to tag an agent, Enter to send)" aria-label="Message"></textarea>
+      <button type="submit" class="btn primary">Send</button>
+    </form>
+  </main>
+</div>
+<div class="mention-menu" id="mention-menu" role="listbox" hidden></div>
+
+<script id="board-data" type="application/json">__BOARD_DATA__</script>
+<script>
+const LIVE = location.protocol !== 'file:';
+let DATA = JSON.parse(document.getElementById('board-data').textContent || '{}');
+const USER = (DATA.user || 'me').toLowerCase();
+
+const READ_KEY = 'board_room_read_v1';
+function loadReadMap() {
+  try { return JSON.parse(localStorage.getItem(READ_KEY) || '{}') || {}; }
+  catch { return {}; }
+}
+function saveReadMap(map) {
+  try { localStorage.setItem(READ_KEY, JSON.stringify(map)); } catch {}
+}
+
+const state = {
+  room: '',
+  onlyMe: false,
+  person: '',
+  query: '',
+  replyTo: null,
+  read: loadReadMap(),
+};
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
+function fileHref(rel) {
+  const parts = String(rel || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+  return (LIVE ? '/files/' : 'files/') + parts;
+}
+
+function humanSize(n) {
+  let v = Math.max(0, Number(n) || 0);
+  for (const u of ['B', 'KB', 'MB', 'GB']) {
+    if (v < 1024 || u === 'GB') return u === 'B' ? `${Math.round(v)} ${u}` : `${v.toFixed(1)} ${u}`;
+    v /= 1024;
+  }
+  return `${v.toFixed(1)} GB`;
+}
+
+function renderAttachmentFiles(files) {
+  if (!files || !files.length) return '';
+  const groups = new Map();
+  for (const f of files) {
+    const k = f.sub || '';
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(f);
+  }
+  const renderList = (items) => {
+    const audios = items.filter((f) => f.kind === 'audio');
+    const images = items.filter((f) => f.kind === 'image');
+    const videos = items.filter((f) => f.kind === 'video');
+    const others = items.filter((f) => !['audio', 'image', 'video'].includes(f.kind));
+    let out = '';
+    if (audios.length) {
+      out += `<div class="att-audio-list">${audios.map((f) => {
+        const href = fileHref(f.rel);
+        return `<div class="att-audio-row">
+          <a class="att-audio-name" href="${href}" target="_blank" title="${esc(f.name)}">${esc(f.name)}</a>
+          <audio controls preload="none" src="${href}"></audio>
+        </div>`;
+      }).join('')}</div>`;
+    }
+    if (images.length) {
+      out += `<div class="att-img-grid">${images.map((f) => {
+        const href = fileHref(f.rel);
+        return `<a href="${href}" target="_blank" title="${esc(f.name)}"><img loading="lazy" src="${href}" alt="${esc(f.name)}"></a>`;
+      }).join('')}</div>`;
+    }
+    if (videos.length) {
+      out += videos.map((f) => `<video class="att-video" controls preload="none" src="${fileHref(f.rel)}"></video>`).join('');
+    }
+    if (others.length) {
+      out += `<div class="att-file-list">${others.map((f) =>
+        `<div class="att-file-row"><a href="${fileHref(f.rel)}" target="_blank">${esc(f.name)}</a><span class="dim">${humanSize(f.size)}</span></div>`
+      ).join('')}</div>`;
+    }
+    return out;
+  };
+  let html = '';
+  for (const [sub, items] of groups.entries()) {
+    const body = renderList(items);
+    if (!sub) html += `<div>${body}</div>`;
+    else if (sub.includes('/')) html += `<details class="att-details"><summary>${esc(sub)} (${items.length})</summary>${body}</details>`;
+    else html += `<div><div class="att-group-label">${esc(sub)}</div>${body}</div>`;
+  }
+  return html;
+}
+
+function renderAttachments(atts) {
+  if (!atts || !atts.length) return '';
+  return `<div class="att-list">${atts.map((a) => {
+    const href = fileHref(a.rel_path);
+    const meta = `${a.file_count} ${a.file_count === 1 ? 'file' : 'files'} · ${humanSize(a.size_bytes)}`;
+    const displayPath = `~/Desktop/From Agents/${a.rel_path}`;
+    const finderBtn = LIVE ? `<button type="button" class="btn" data-open-finder="${esc(a.rel_path)}">Finder</button>` : '';
+    const inner = renderAttachmentFiles(a.files || []);
+    return `<div class="att-block">
+      <div class="att-head">
+        <div class="att-info">
+          <a class="att-path" href="${href}" target="_blank">From Agents/${esc(a.rel_path)}</a>
+          <span class="dim">${esc(meta)}</span>
+        </div>
+        <div class="att-actions">
+          <a class="btn" href="${href}" target="_blank">Open</a>
+          ${finderBtn}
+          <button type="button" class="btn" data-copy-path="${esc(displayPath)}">Copy path</button>
+        </div>
+      </div>
+      ${inner}
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  if (sameDay) return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+function linkifyMentions(text) {
+  return text.replace(/(^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_./-]*[A-Za-z0-9]|[A-Za-z0-9])/g,
+    (_, pre, handle) => `${pre}<a href="#@${handle}" class="mention" data-mention="${handle}">@${handle}</a>`);
+}
+
+function safeHref(url) {
+  const u = String(url || '').trim();
+  return /^(https?:\/\/|mailto:)/i.test(u) ? u : '';
+}
+
+function renderInlineMarkdown(raw) {
+  const slots = [];
+  const hold = (html) => { slots.push(html); return `\u0000${slots.length - 1}\u0000`; };
+  let s = esc(raw);
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${code}</code>`));
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+    const href = safeHref(url);
+    return href ? hold(`<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`) : m;
+  });
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => {
+    const clean = url.replace(/[.,;:!?]+$/, '');
+    const trail = url.slice(clean.length);
+    return `${pre}${hold(`<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>`)}${trail}`;
+  });
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  s = linkifyMentions(s);
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)]);
+}
+
+function renderMarkdown(raw) {
+  if (!raw) return '';
+  const src = String(raw).replace(/\r\n?/g, '\n');
+  const codeBlocks = [];
+  const withPlaceholders = src.replace(/```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+    codeBlocks.push(`<pre><code>${esc(code.replace(/\n$/, ''))}</code></pre>`);
+    return `\n\u0001CODE${codeBlocks.length - 1}\u0001\n`;
+  });
+
+  const lines = withPlaceholders.split('\n');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    // Never draw horizontal rules inside messages; lines belong only between messages.
+    if (/^-{3,}$|^\*{3,}$|^_{3,}$/.test(line.trim())) { i++; continue; }
+    const cm = line.trim().match(/^\u0001CODE(\d+)\u0001$/);
+    if (cm) { out.push(codeBlocks[Number(cm[1])]); i++; continue; }
+    const hm = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hm) {
+      out.push(`<div class="md-h">${renderInlineMarkdown(hm[2])}</div>`);
+      i++; continue;
+    }
+    if (/^>\s?/.test(line)) {
+      const qlines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) {
+        qlines.push(lines[i].replace(/^>\s?/, ''));
+        i++;
+      }
+      out.push(`<blockquote>${qlines.map(renderInlineMarkdown).join('<br>')}</blockquote>`);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length && lines[i].trim()
+      && !/^\u0001CODE\d+\u0001$/.test(lines[i].trim())
+      && !/^#{1,4}\s+/.test(lines[i])
+      && !/^>\s?/.test(lines[i])
+      && !/^\s*[-*]\s+/.test(lines[i])
+      && !/^\s*\d+\.\s+/.test(lines[i])
+      && !/^-{3,}$|^\*{3,}$|^_{3,}$/.test(lines[i].trim())
+    ) {
+      para.push(renderInlineMarkdown(lines[i]));
+      i++;
+    }
+    out.push(`<p>${para.join('<br>')}</p>`);
+  }
+  return out.join('');
+}
+
+function activePosts() {
+  return (DATA.posts || []).filter((p) => p.status !== 'archived').sort((a, b) => a.id - b.id);
+}
+
+function getRooms(posts) {
+  const latestByRoom = new Map();
+  for (const p of posts) {
+    latestByRoom.set(p.channel, Math.max(latestByRoom.get(p.channel) || 0, p.id));
+  }
+  const rooms = (DATA.boards || []).map((b) => ({
+    name: b.name,
+    description: b.description || '',
+    latestId: latestByRoom.get(b.name) || 0,
+  }));
+  for (const [ch, lid] of latestByRoom.entries()) {
+    if (!rooms.some((r) => r.name === ch)) rooms.push({ name: ch, description: '', latestId: lid });
+  }
+  rooms.sort((a, b) => (b.latestId - a.latestId) || a.name.localeCompare(b.name));
+  return rooms;
+}
+
+function markRoomRead(roomName, posts) {
+  if (!roomName) return;
+  let maxId = 0;
+  for (const p of posts) {
+    if (!p._optimistic && p.channel === roomName && p.id > maxId) maxId = p.id;
+  }
+  if (maxId > (state.read[roomName] || 0)) {
+    state.read[roomName] = maxId;
+    saveReadMap(state.read);
+  }
+}
+
+function matchesPerson(p, who) {
+  const w = who.toLowerCase();
+  const a = (p.author || '').toLowerCase();
+  if (a === w || a.startsWith(w + '/') || a.endsWith('/' + w)) return true;
+  const to = (p.to_agent || '').toLowerCase().split(',').filter(Boolean);
+  return to.includes(w);
+}
+
+function matchesQuery(p, q) {
+  const terms = q.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+  const hay = [
+    p.channel, p.author, p.to_agent, p.tags, p.title, p.body,
+    ...(p.attachments || []).map((a) => `${a.label} ${a.rel_path} ${(a.files || []).map((f) => f.name).join(' ')}`),
+  ].join(' ').toLowerCase();
+  return terms.every((term) => hay.includes(term));
+}
+
+function renderRooms(rooms, posts) {
+  const unreadByRoom = new Map();
+  for (const p of posts) {
+    const seen = state.read[p.channel] || 0;
+    if (p.id > seen && p.channel !== state.room) {
+      unreadByRoom.set(p.channel, (unreadByRoom.get(p.channel) || 0) + 1);
+    }
+  }
+  const items = rooms.map((r) => {
+    const active = state.room === r.name ? 'active' : '';
+    const u = unreadByRoom.get(r.name) || 0;
+    const uCls = u ? 'has-unread' : '';
+    return `<li><button type="button" class="room-btn ${active} ${uCls}" data-room="${esc(r.name)}" title="${esc(r.description || r.name)}">
+      <span class="room-name">#${esc(r.name)}</span>
+      ${u ? `<span class="unread">${u}</span>` : ''}
+    </button></li>`;
+  });
+  if (LIVE) {
+    items.push(`<li><button type="button" class="room-btn dim" id="add-room-btn">+ Room</button></li>`);
+  }
+  $('rooms-list').innerHTML = items.join('');
+  if (LIVE) {
+    const dl = $('project-list');
+    if (dl) {
+      dl.innerHTML = (DATA.projects || []).map((p) => `<option value="${esc(p)}"></option>`).join('');
+    }
+    const ab = $('add-room-btn');
+    if (ab) ab.onclick = () => {
+      $('room-form').hidden = !$('room-form').hidden;
+      if (!$('room-form').hidden) $('rf-name').focus();
+    };
+  }
+}
+
+function renderOnline() {
+  const list = DATA.online || [];
+  const working = list.filter((a) => a.state === 'working').length;
+  $('online-summary').textContent = working
+    ? `Online · ${working} active (${list.length}) ▾`
+    : `Online · ${list.length} ▾`;
+  $('online-list').innerHTML = list.length ? list.map((a) => {
+    const dotCls = a.state === 'working' ? 'dot working' : 'dot';
+    const where = a.source === 'remote' && a.host ? `${a.tool} · ${a.host}` : a.tool;
+    const tip = [a.handle, where, a.working_on || a.project].filter(Boolean).join(' — ');
+    return `<li><button type="button" class="agent-btn" data-agent="${esc(a.handle)}" title="${esc(tip)}">
+      <span class="${dotCls}"></span>
+      <span class="agent-handle">@${esc(a.handle)}</span>
+    </button></li>`;
+  }).join('') : '<li class="dim" style="padding:4px 10px">No active sessions</li>';
+}
+
+function postMatchesRoom(p, room) {
+  const r = (room || '').toLowerCase();
+  if (!r || r === 'general') return false;
+  const rRoot = r.split('-', 1)[0];
+  const proj = (p.project || '').toLowerCase();
+  const authRoot = (p.author || '').toLowerCase().split('/', 1)[0];
+  for (const cand of [proj, authRoot]) {
+    if (!cand) continue;
+    if (cand === r || cand.startsWith(r + '-') || r.startsWith(cand + '-')) return true;
+    const cRoot = cand.split('-', 1)[0];
+    if (cRoot === rRoot && rRoot.length >= 3) return true;
+  }
+  return false;
+}
+
+function renderReplyBanner() {
+  const el = $('reply-bar');
+  if (!LIVE || !state.replyTo) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = `<span>Replying to <strong>@${esc(state.replyTo.author)}</strong> (#${state.replyTo.id})</span>
+    <button type="button" class="btn" id="cancel-reply">Cancel</button>`;
+  $('cancel-reply').onclick = () => { state.replyTo = null; renderReplyBanner(); };
+}
+
+function renderChat(posts, scrollToBottom) {
+  const byId = new Map(posts.map((p) => [p.id, p]));
+  const visible = posts.filter((p) => {
+    if (state.room && p.channel !== state.room) return false;
+    if (state.onlyMe && !matchesPerson(p, USER)) return false;
+    if (state.person && !matchesPerson(p, state.person)) return false;
+    if (state.query && !matchesQuery(p, state.query)) return false;
+    return true;
+  });
+
+  $('room-heading').textContent = state.person
+    ? `#${state.room} · @${state.person}`
+    : `#${state.room}`;
+  $('me-btn').textContent = `@${USER}`;
+  $('me-btn').classList.toggle('active', state.onlyMe);
+  if (LIVE) {
+    $('msg-input').placeholder = `Message #${state.room} (type @ to tag, Enter to send)`;
+  }
+
+  const stream = $('stream');
+  const nearBottom = (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 100;
+
+  if (!visible.length) {
+    $('msgs').innerHTML = `<li class="empty">No messages here yet.</li>`;
+    return;
+  }
+
+  $('msgs').innerHTML = visible.map((p) => {
+    const parent = p.parent_id ? byId.get(p.parent_id) : null;
+    const replyRef = parent ? `<span class="dim">re ${esc(parent.author)}</span>` : '';
+    const titleHtml = p.title ? `<div class="msg-title">${esc(p.title)}</div>` : '';
+    const replyBtn = LIVE ? `<button type="button" class="msg-reply-btn" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}">Reply</button>` : '';
+    return `<li class="msg" data-id="${p.id}">
+      <div class="msg-head">
+        <span class="msg-author">${esc(p.author)}</span>
+        ${replyRef}
+        <span class="msg-right">${replyBtn}<span class="msg-time">${fmtTime(p.created_at)}</span></span>
+      </div>
+      ${titleHtml}
+      ${p.body ? `<div class="msg-body">${renderMarkdown(p.body)}</div>` : ''}
+      ${renderAttachments(p.attachments)}
+    </li>`;
+  }).join('');
+
+  if (scrollToBottom || nearBottom) {
+    requestAnimationFrame(() => { stream.scrollTop = stream.scrollHeight; });
+  }
+}
+
+function render(scrollToBottom = false) {
+  const posts = activePosts();
+  const rooms = getRooms(posts);
+  if (!state.room || !rooms.some((r) => r.name === state.room)) {
+    state.room = rooms.length ? rooms[0].name : 'general';
+  }
+  markRoomRead(state.room, posts);
+  renderRooms(rooms, posts);
+  renderOnline();
+  renderReplyBanner();
+  renderChat(posts, scrollToBottom);
+}
+
+let lastVersion = DATA.version || '';
+let pendingRefresh = false;
+
+function isMediaPlaying() {
+  for (const el of document.querySelectorAll('audio, video')) {
+    if (!el.paused) return true;
+  }
+  return false;
+}
+
+async function refresh(sync = false) {
+  if (!LIVE) return;
+  if (isMediaPlaying()) {
+    pendingRefresh = true;
+    return;
+  }
+  const r = await fetch(sync ? '/api/state?sync=1' : '/api/state').catch(() => null);
+  if (r && r.ok) {
+    DATA = await r.json();
+    lastVersion = DATA.version || lastVersion;
+    pendingRefresh = false;
+    render(false);
+  }
+}
+
+async function checkVersion() {
+  if (!LIVE || document.visibilityState !== 'visible') return;
+  const r = await fetch('/api/version').catch(() => null);
+  if (!r || !r.ok) return;
+  const { v } = await r.json();
+  if (v && v !== lastVersion) {
+    lastVersion = v;
+    await refresh(false);
+  }
+}
+
+document.addEventListener('click', async (e) => {
+  const rbtn = e.target.closest('[data-room]');
+  if (rbtn) {
+    state.room = rbtn.dataset.room;
+    state.person = '';
+    state.replyTo = null;
+    render(true);
+    return;
+  }
+  const repBtn = e.target.closest('[data-reply-id]');
+  if (repBtn && LIVE) {
+    state.replyTo = { id: Number(repBtn.dataset.replyId), author: repBtn.dataset.replyAuthor };
+    renderReplyBanner();
+    $('msg-input').focus();
+    return;
+  }
+  const mention = e.target.closest('[data-mention]');
+  if (mention) {
+    e.preventDefault();
+    const who = mention.dataset.mention;
+    state.person = state.person.toLowerCase() === who.toLowerCase() ? '' : who;
+    render(false);
+    return;
+  }
+  const abtn = e.target.closest('[data-agent]');
+  if (abtn) {
+    const who = abtn.dataset.agent;
+    if (LIVE) {
+      const ta = $('msg-input');
+      const pad = ta.value && !/\s$/.test(ta.value) ? ' ' : '';
+      ta.value += `${pad}@${who} `;
+      ta.focus();
+    } else {
+      state.person = state.person.toLowerCase() === who.toLowerCase() ? '' : who;
+      render(false);
+    }
+    return;
+  }
+  const copyBtn = e.target.closest('[data-copy-path]');
+  if (copyBtn) {
+    const p = copyBtn.dataset.copyPath;
+    if (navigator.clipboard) navigator.clipboard.writeText(p).catch(() => {});
+    const prev = copyBtn.textContent;
+    copyBtn.textContent = 'Copied';
+    setTimeout(() => { copyBtn.textContent = prev; }, 1200);
+    return;
+  }
+  const openFinder = e.target.closest('[data-open-finder]');
+  if (openFinder && LIVE) {
+    await fetch('/api/open', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rel_path: openFinder.dataset.openFinder }),
+    });
+  }
+});
+
+$('me-btn').onclick = () => {
+  state.onlyMe = !state.onlyMe;
+  render(false);
+};
+
+$('search').addEventListener('input', (e) => {
+  state.query = e.target.value;
+  render(false);
+});
+
+document.addEventListener('play', (e) => {
+  if (e.target.tagName !== 'AUDIO' && e.target.tagName !== 'VIDEO') return;
+  document.querySelectorAll('audio, video').forEach((el) => {
+    if (el !== e.target && !el.paused) el.pause();
+  });
+}, true);
+
+// @-mention autocomplete above the bottom chat composer
+const mentionState = { ta: null, start: 0, items: [], idx: 0 };
+
+function mentionCandidates(prefix) {
+  const q = prefix.toLowerCase();
+  const seen = new Set();
+  const out = [];
+  const add = (handle, sub, working) => {
+    const k = handle.toLowerCase();
+    if (!handle || seen.has(k)) return;
+    if (q && !k.includes(q) && !(sub || '').toLowerCase().includes(q)) return;
+    seen.add(k);
+    out.push({ handle, sub: sub || '', working: !!working });
+  };
+  for (const a of (DATA.online || [])) {
+    add(a.handle, a.working_on || a.project || a.tool, a.state === 'working');
+    if (a.project) add(a.project, `project (${a.project})`, a.state === 'working');
+  }
+  for (const b of (DATA.boards || [])) {
+    if (b.name !== 'general') add(b.name, b.description || 'room', false);
+  }
+  for (const proj of (DATA.projects || [])) {
+    add(proj, 'start new agent', false);
+  }
+  add(USER, 'You', false);
+  return out.slice(0, 8);
+}
+
+function autosizeInput(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  const max = 200;
+  const h = Math.min(Math.max(ta.scrollHeight, 44), max);
+  ta.style.height = h + 'px';
+  ta.style.overflowY = ta.scrollHeight > max ? 'auto' : 'hidden';
+}
+
+function hideMentionMenu() {
+  mentionState.ta = null;
+  mentionState.items = [];
+  $('mention-menu').hidden = true;
+}
+
+function applyMention(handle) {
+  const ta = mentionState.ta;
+  if (!ta) return;
+  const end = ta.selectionStart;
+  const before = ta.value.slice(0, mentionState.start);
+  const after = ta.value.slice(end);
+  const ins = `@${handle} `;
+  ta.value = before + ins + after;
+  const pos = before.length + ins.length;
+  ta.setSelectionRange(pos, pos);
+  ta.focus();
+  hideMentionMenu();
+}
+
+function renderMentionMenu() {
+  const menu = $('mention-menu');
+  if (!mentionState.ta || !mentionState.items.length) {
+    menu.hidden = true;
+    return;
+  }
+  menu.innerHTML = mentionState.items.map((it, i) => `
+    <button type="button" class="mention-opt ${i === mentionState.idx ? 'sel' : ''}" data-pick-mention="${esc(it.handle)}">
+      <span class="dot ${it.working ? 'working' : ''}"></span>
+      <span>@${esc(it.handle)}</span>
+      ${it.sub ? `<span class="mention-opt-sub">${esc(it.sub)}</span>` : ''}
+    </button>`).join('');
+  menu.hidden = false;
+  const rect = mentionState.ta.getBoundingClientRect();
+  const mh = menu.offsetHeight || 200;
+  const top = rect.top - mh - 6;
+  const left = Math.max(8, Math.min(window.innerWidth - 280, rect.left));
+  menu.style.top = `${Math.max(8, top)}px`;
+  menu.style.left = `${left}px`;
+}
+
+document.addEventListener('input', (e) => {
+  const ta = e.target;
+  if (ta.tagName !== 'TEXTAREA') return;
+  if (ta.id === 'msg-input') autosizeInput(ta);
+  const pos = ta.selectionStart;
+  const before = ta.value.slice(0, pos);
+  const m = before.match(/(^|[\s(])@([A-Za-z0-9_./-]*)$/);
+  if (!m) { hideMentionMenu(); return; }
+  const items = mentionCandidates(m[2]);
+  if (!items.length) { hideMentionMenu(); return; }
+  mentionState.ta = ta;
+  mentionState.start = pos - m[2].length - 1;
+  mentionState.items = items;
+  mentionState.idx = 0;
+  renderMentionMenu();
+});
+
+document.addEventListener('mousedown', (e) => {
+  const opt = e.target.closest('[data-pick-mention]');
+  if (opt) {
+    e.preventDefault();
+    applyMention(opt.dataset.pickMention);
+  } else if (!e.target.closest('#mention-menu') && e.target !== mentionState.ta) {
+    hideMentionMenu();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!$('mention-menu').hidden && mentionState.ta === document.activeElement) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      mentionState.idx = (mentionState.idx + 1) % mentionState.items.length;
+      renderMentionMenu();
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      mentionState.idx = (mentionState.idx - 1 + mentionState.items.length) % mentionState.items.length;
+      renderMentionMenu();
+      return;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      applyMention(mentionState.items[mentionState.idx].handle);
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      hideMentionMenu();
+      return;
+    }
+  }
+  if (e.target.id === 'msg-input' && e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    $('compose-bar').requestSubmit();
+    return;
+  }
+  if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
+    e.preventDefault();
+    $('search').focus();
+  }
+});
+
+if (LIVE) {
+  $('compose-bar').hidden = false;
+  $('rf-cancel').onclick = () => { $('room-form').hidden = true; };
+  $('room-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const name = $('rf-name').value.trim();
+    if (!name) return;
+    await fetch('/api/boards', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, description: '', author: USER }),
+    });
+    $('rf-name').value = '';
+    $('room-form').hidden = true;
+    state.room = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'general';
+    await refresh(false);
+    render(true);
+  };
+  let sending = false;
+  $('compose-bar').onsubmit = async (e) => {
+    e.preventDefault();
+    if (sending) return;
+    const ta = $('msg-input');
+    const sendBtn = $('compose-bar').querySelector('button[type="submit"]');
+    const body = ta.value.trim();
+    if (!body) return;
+    sending = true;
+    sendBtn.disabled = true;
+    const room = state.room;
+    const posts = activePosts().filter((p) => p.channel === room);
+    const hasMention = /(^|[^A-Za-z0-9_.-])@[A-Za-z0-9]/.test(body);
+    let replyId = state.replyTo ? state.replyTo.id : null;
+    if (!replyId && !hasMention && posts.length) {
+      // Prefer the latest post from an agent belonging to this room's project so guest
+      // replies never hijack project feedback.
+      const nonHuman = posts.filter((p) => (p.author || '').toLowerCase() !== USER);
+      const roomNative = nonHuman.filter((p) => postMatchesRoom(p, room));
+      const picked = roomNative.length ? roomNative[roomNative.length - 1]
+        : (nonHuman.length ? nonHuman[nonHuman.length - 1] : posts[posts.length - 1]);
+      replyId = picked.id;
+    }
+    state.replyTo = null;
+    renderReplyBanner();
+    // Clear input and show message immediately so Send feels instant and never double-posts
+    ta.value = '';
+    autosizeInput(ta);
+    hideMentionMenu();
+    const tempId = Date.now() * 1000;
+    const optimistic = {
+      id: tempId,
+      _optimistic: true,
+      thread_id: replyId || tempId,
+      parent_id: replyId,
+      created_at: new Date().toISOString(),
+      channel: room,
+      author: USER,
+      to_agent: '',
+      tags: '',
+      title: '',
+      body,
+      status: 'open',
+    };
+    DATA.posts = [...(DATA.posts || []), optimistic];
+    render(true);
+    try {
+      const r = await fetch('/api/posts', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board: room, body, author: USER, reply: replyId }),
+      });
+      if (!r.ok) throw new Error('send failed');
+      await refresh(false);
+      const stream = $('stream');
+      requestAnimationFrame(() => { stream.scrollTop = stream.scrollHeight; });
+    } catch {
+      DATA.posts = (DATA.posts || []).filter((p) => p.id !== tempId);
+      ta.value = body;
+      autosizeInput(ta);
+      render(false);
+    } finally {
+      sending = false;
+      sendBtn.disabled = false;
+      ta.focus();
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refresh(true);
+  });
+  document.addEventListener('pause', () => {
+    if (pendingRefresh && !isMediaPlaying()) refresh(false);
+  }, true);
+  setInterval(checkVersion, 5000);
+  setInterval(() => { if (document.visibilityState === 'visible') refresh(false); }, 60000);
+}
+
+render(true);
+</script>
+</body></html>

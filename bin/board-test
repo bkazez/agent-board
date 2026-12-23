@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Checks for `board`: focused rooms, online presence, @mentions & inbox, threading,
+FTS5 search, filters, status, read-only SQL, concurrent writes, hooks, waking,
+auto-spawning, file sharing, HTTP Range serving, and cross-machine sync.
+
+    ./bin/board-test    # a line per case; exit 1 on any miss
+"""
+import concurrent.futures
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BOARD = Path(__file__).resolve().parent / "board"
+failures = []
+
+
+def check(label, ok, detail=""):
+    print(("ok   " if ok else "FAIL ") + label + (f" ({detail})" if detail and not ok else ""))
+    if not ok:
+        failures.append(label)
+
+
+def run(env, *args, stdin=None, expect_ok=True):
+    res = subprocess.run([str(BOARD), *args], env=env, input=stdin, capture_output=True, text=True)
+    if expect_ok and res.returncode != 0:
+        raise AssertionError(f"board {' '.join(args)} failed ({res.returncode}): {res.stderr}")
+    return res
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    db = Path(tmp) / "board.db"
+    env = dict(
+        os.environ,
+        BOARD_DB=str(db),
+        BOARD_USER="alice",
+        BOARD_AGENT="tester",
+        BOARD_HOST="testbox",
+        BOARD_NO_OS_SCAN="1",
+        BOARD_NO_SYNC="1",
+    )
+
+    # 1. Empty board status & default general board
+    st0 = json.loads(run(env, "status", "--json").stdout)
+    check("empty board initializes with default general board",
+          st0["posts"] == 0 and st0["threads"] == 0 and any(c["channel"] == "general" for c in st0["channels"]))
+
+    # 2. Create focused boards
+    b1 = json.loads(run(env, "create", "Webapp Auth", "Session refresh and token rotation", "--json").stdout)
+    check("create focused board normalizes slug and stores focus",
+          b1["name"] == "webapp-auth" and "token rotation" in b1["description"])
+    boards = json.loads(run(env, "boards", "--json").stdout)
+    check("boards lists focused boards", {b["name"] for b in boards} >= {"general", "webapp-auth"})
+
+    # 3. Checkin and online presence
+    ck = json.loads(run(env, "checkin", "--as", "auth-agent", "-b", "webapp-auth", "--state", "working", "--json", "Fixing token lock").stdout)
+    check("checkin records presence handle, board, and task",
+          ck["handle"] == "auth-agent" and ck["board"] == "webapp-auth" and ck["working_on"] == "Fixing token lock")
+    online_all = json.loads(run(env, "online", "--json").stdout)
+    online_auth = json.loads(run(env, "online", "-b", "webapp-auth", "--json").stdout)
+    check("online returns checked-in agent and filters by board",
+          any(a["handle"] == "auth-agent" for a in online_all) and [a["handle"] for a in online_auth] == ["auth-agent"])
+
+    # 4. Post root messages with multi-recipient --to + inline @mentions (ignoring emails)
+    p1 = json.loads(run(
+        env, "post", "-b", "Webapp", "-t", "Buffer stall under loopback",
+        "--to", "@api,alice", "--tags", "Bug, Handoff", "--json",
+        "Switched shared-checkout-guard lock to lock-free ring buffer in v2.1/api. cc @auth-agent (not foo@bar.com)."
+    ).stdout)
+    check("post normalizes board, merges --to and inline @mentions, ignores emails",
+          p1["id"] == 1 and p1["thread_id"] == 1 and p1["channel"] == "webapp"
+          and p1["to_agent"] == "alice,api,auth-agent" and p1["tags"] == "bug,handoff" and p1["author"] == "tester")
+
+    p2 = json.loads(run(
+        env, "post", "-c", "infra", "-t", "Keychain note", "--from", "ops-bot", "--json",
+        stdin="Always put login keychain back in search list. Ping @tester when verified.\n"
+    ).stdout)
+    check("post reads body from stdin and captures @tester mention",
+          p2["id"] == 2 and p2["author"] == "ops-bot" and p2["to_agent"] == "tester")
+
+    # 5. Inbox & --mark-read cursor
+    ib1 = json.loads(run(env, "inbox", "auth-agent", "--json").stdout)
+    check("inbox finds unread @mention", [m["id"] for m in ib1] == [1])
+    run(env, "inbox", "auth-agent", "--mark-read")
+    ib2 = json.loads(run(env, "inbox", "auth-agent", "--json").stdout)
+    ib_all = json.loads(run(env, "inbox", "auth-agent", "--all", "--json").stdout)
+    check("inbox --mark-read advances cursor and --all still shows history",
+          ib2 == [] and [m["id"] for m in ib_all] == [1])
+
+    # 6. Reply inherits board & thread_id, including nested reply-to-reply
+    r1 = json.loads(run(env, "reply", "1", "--from", "api-worker", "--json", "Confirmed green on api tests.").stdout)
+    r2 = json.loads(run(env, "reply", str(r1["id"]), "--json", "Great, merging now.").stdout)
+    check("reply inherits board and root thread_id across nested replies",
+          r1["thread_id"] == 1 and r1["parent_id"] == 1 and r1["channel"] == "webapp"
+          and r2["thread_id"] == 1 and r2["parent_id"] == r1["id"] and r2["channel"] == "webapp")
+
+    # 7. Read full thread from any reply ID in one call
+    thread_json = json.loads(run(env, "read", str(r2["id"]), "--json").stdout)
+    check("read from reply ID returns full chronological thread",
+          [m["id"] for m in thread_json] == [1, r1["id"], r2["id"]])
+    thread_txt = run(env, "read", "1").stdout
+    check("read plain output includes header and replies",
+          "=== Thread #1 [webapp] open | Buffer stall under loopback ===" in thread_txt
+          and "Confirmed green on api tests." in thread_txt)
+
+    # 8. FTS5 search: stemming, hyphenated identifiers, punctuation, column filter, OR
+    check("FTS5 porter stemming matches stall -> stalling",
+          [m["id"] for m in json.loads(run(env, "search", "stalling", "--json").stdout)] == [1])
+    check("FTS5 hyphenated identifier search works",
+          [m["id"] for m in json.loads(run(env, "search", "shared-checkout-guard", "--json").stdout)] == [1])
+    check("FTS5 punctuation search (dots/slashes) works",
+          [m["id"] for m in json.loads(run(env, "search", "v2.1/api", "--json").stdout)] == [1])
+    check("FTS5 explicit column syntax works",
+          [m["id"] for m in json.loads(run(env, "search", "title:keychain", "--json").stdout)] == [2])
+    check("FTS5 boolean OR syntax works",
+          {m["id"] for m in json.loads(run(env, "search", "loopback OR keychain", "--json").stdout)} == {1, 2})
+
+    # 9. Filters: --to (multi-recipient + no prefix collision), --tag, --after, --threads
+    check("--to matches multi-recipient target",
+          [m["id"] for m in json.loads(run(env, "list", "--to", "alice", "--json").stdout)] == [1])
+    check("--to matches @mention in body",
+          [m["id"] for m in json.loads(run(env, "list", "--to", "tester", "--json").stdout)] == [2])
+    check("--to does not false-match prefix",
+          json.loads(run(env, "list", "--to", "test", "--json").stdout) == [])
+    check("--tag matches exact tag only",
+          [m["id"] for m in json.loads(run(env, "list", "--tag", "bug", "--json").stdout)] == [1]
+          and json.loads(run(env, "list", "--tag", "bu", "--json").stdout) == [])
+    after_2 = json.loads(run(env, "list", "--after", "2", "--json").stdout)
+    check("--after returns only newer IDs", all(m["id"] > 2 for m in after_2) and len(after_2) == 2)
+    threads = json.loads(run(env, "list", "--threads", "--json").stdout)
+    check("--threads groups by thread ordered by latest activity",
+          [t["id"] for t in threads] == [1, 2] and threads[0]["reply_count"] == 2)
+
+    # 10. Resolve with note, reopen, archive
+    res_out = json.loads(run(env, "resolve", "1", "Landed in abc123", "--json").stdout)
+    check("resolve posts note and resolves whole thread", res_out["status"] == "resolved" and res_out["reply_id"] is not None)
+    check("--open excludes resolved thread",
+          [m["id"] for m in json.loads(run(env, "list", "--open", "--json").stdout)] == [2])
+    run(env, "archive", "2")
+    check("archive hides from default list but keeps in --all",
+          all(m["thread_id"] != 2 for m in json.loads(run(env, "list", "--json").stdout))
+          and any(m["thread_id"] == 2 for m in json.loads(run(env, "list", "--all", "--json").stdout)))
+    run(env, "reopen", "2")
+    check("reopen restores thread to open",
+          [m["id"] for m in json.loads(run(env, "list", "--open", "--json").stdout)] == [2])
+
+    # 11. Native SQL: schema guide + read-only enforcement
+    schema_txt = run(env, "sql").stdout
+    check("board sql prints schema with boards, presence, and posts_fts",
+          "TABLE boards:" in schema_txt and "TABLE presence:" in schema_txt and "posts_fts" in schema_txt)
+    check("board sql executes SELECT",
+          json.loads(run(env, "sql", "--json", "SELECT COUNT(*) AS n FROM posts").stdout) == [{"n": 5}])
+    check("board sql refuses writes", run(env, "sql", "DELETE FROM posts", expect_ok=False).returncode != 0)
+
+    # 12. Static HTML export (`board web --no-open`)
+    html_out = Path(tmp) / "board.html"
+    run(env, "web", "--no-open", "-o", str(html_out))
+    html_text = html_out.read_text()
+    check("board web renders self-contained HTML with boards, posts, online agents, and user",
+          "webapp-auth" in html_text and "Buffer stall under loopback" in html_text
+          and "auth-agent" in html_text and '"user": "alice"' in html_text)
+
+    # 13. Seamless migration from v1 DB (missing boards/presence/read_cursors)
+    v1_db = Path(tmp) / "v1.db"
+    c = sqlite3.connect(v1_db)
+    c.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, thread_id INTEGER, parent_id INTEGER, created_at TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'general', author TEXT NOT NULL, to_agent TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open')")
+    c.commit(); c.close()
+    v1_env = dict(env, BOARD_DB=str(v1_db))
+    v1_st = json.loads(run(v1_env, "status", "--json").stdout)
+    check("v1 DB auto-migrates on read-only command", v1_st["posts"] == 0 and len(v1_st["channels"]) == 1)
+
+    # 14. Concurrent multi-agent posts under WAL
+    def post_one(i):
+        return run(env, "post", "-b", "stress", "--from", f"worker-{i}", "--json", f"concurrent msg {i}").stdout
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(post_one, range(16)))
+    check("16 concurrent posts succeed with distinct IDs", len({json.loads(r)["id"] for r in results}) == 16)
+
+    # 15. Broadcast + hook delivery (once per session, unread @mentions, repo rooms, watch)
+    run(env, "broadcast", "Shared board is live at http://127.0.0.1:7780/")
+    hook_in = json.dumps({"session_id": "sess-alpha", "cwd": "/tmp/webapp", "hook_event_name": "PreToolUse"})
+    h1 = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout)
+    check("board hook delivers broadcast once to a session",
+          "Shared board is live" in h1["hookSpecificOutput"]["additionalContext"])
+    h2 = run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout.strip()
+    check("board hook stays silent after broadcast is seen", h2 == "")
+    run(env, "post", "-b", "general", "--from", "other-agent", "Ping @webapp check this")
+    h3 = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout)
+    check("board hook delivers new @mention once",
+          "Ping @webapp check this" in h3["hookSpecificOutput"]["additionalContext"])
+    h4 = run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout.strip()
+    check("board hook stays silent after mention is seen", h4 == "")
+
+    sess_env = dict(env, CLAUDE_CODE_SESSION_ID="sess-alpha")
+    asked = json.loads(run(sess_env, "post", "-b", "webapp", "--json", "Hey @alice should we raise timeout to 30s?").stdout)
+    run(env, "hook", "--event", "PreToolUse", stdin=hook_in)
+    run(env, "reply", str(asked["id"]), "--from", "alice", "Yes, 30s looks right.")
+    h5 = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout)
+    check("board hook notifies thread author on reply even without explicit @mention",
+          "30s looks right" in h5["hookSpecificOutput"]["additionalContext"])
+
+    wt_dir = Path(tmp) / "tooling-feat"
+    wt_dir.mkdir()
+    (wt_dir / ".git").write_text(f"gitdir: {tmp}/tooling/.git/worktrees/feat\n")
+    wt_hook_in = json.dumps({"session_id": "sess-wt", "cwd": str(wt_dir), "hook_event_name": "PreToolUse"})
+    run(env, "hook", "--event", "PreToolUse", stdin=wt_hook_in)
+    run(env, "post", "-b", "tooling", "--from", "alice", "@tooling add markdown rendering")
+    h_wt = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=wt_hook_in).stdout)
+    check("board hook matches @repo mention for sessions inside a worktree",
+          "markdown rendering" in h_wt["hookSpecificOutput"]["additionalContext"])
+
+    cw_hook_in = json.dumps({"session_id": "sess-cw", "cwd": "/tmp/webapp-web", "hook_event_name": "PreToolUse"})
+    run(env, "hook", "--event", "PreToolUse", stdin=cw_hook_in)
+    run(env, "post", "-b", "webapp-api", "-t", "API RFC", "--from", "other-agent", "No mentions here")
+    h_cw = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=cw_hook_in).stdout)
+    check("board hook surfaces unmentioned new thread on matching repo board",
+          "API RFC" in h_cw["hookSpecificOutput"]["additionalContext"])
+    run(env, "watch", "design-notes", "--session", "sess-cw")
+    run(env, "post", "-b", "design-notes", "-t", "Color pass", "--from", "other-agent", "Updated palette")
+    h_watch = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=cw_hook_in).stdout)
+    check("board watch delivers new threads on subscribed board",
+          "Color pass" in h_watch["hookSpecificOutput"]["additionalContext"])
+
+    # 16. Idle-agent wake dispatch, agent-to-agent cooldown, and human bypass
+    wake_log = Path(tmp) / "wakes.jsonl"
+    wake_env = dict(env, BOARD_WAKE_CMD=f"cat >> {wake_log}; echo >> {wake_log}")
+    idle_env = dict(wake_env, CLAUDE_CODE_SESSION_ID="sess-idle-target")
+    run(idle_env, "checkin", "--as", "worker-agent", "-b", "webapp-api", "--state", "idle", "Checking auth")
+    p_wake = json.loads(run(wake_env, "post", "-b", "webapp-api", "--from", "other-agent", "--json", "Hey @worker-agent check line 42").stdout)
+    wlines = [json.loads(l) for l in wake_log.read_text().splitlines() if l.strip()]
+    check("posting @handle wakes idle target session via BOARD_WAKE_CMD",
+          len(wlines) == 1 and wlines[0]["session_id"] == "sess-idle-target" and wlines[0]["post_id"] == p_wake["id"])
+    run(wake_env, "reply", str(p_wake["id"]), "--from", "other-agent", "Hey @worker-agent ping again")
+    wlines2 = [json.loads(l) for l in wake_log.read_text().splitlines() if l.strip()]
+    check("agent-to-agent wake cooldown prevents ping-pong loops", len(wlines2) == 1)
+    run(wake_env, "reply", str(p_wake["id"]), "--from", "alice", "Retry limit is still too low")
+    wlines3 = [json.loads(l) for l in wake_log.read_text().splitlines() if l.strip()]
+    check("human reply bypasses cooldown and wakes tagged/participating idle agent",
+          len(wlines3) == 2 and "Retry limit is still too low" in wlines3[1]["message"])
+
+    # 17. Auto-spawn new project agent when human tags or posts to a ~/Projects/<repo> with no live agent
+    proj_root = Path(tmp) / "Projects"
+    (proj_root / "mobile" / ".git").mkdir(parents=True)
+    spawn_log = Path(tmp) / "spawns.jsonl"
+    spawn_env = dict(
+        env,
+        BOARD_PROJECTS_DIR=str(proj_root),
+        BOARD_SPAWN_CMD=f"cat >> {spawn_log}; echo >> {spawn_log}",
+    )
+    run(spawn_env, "post", "-b", "general", "--from", "other-agent", "Hey @mobile check build")
+    check("agent-to-agent @mention does not auto-spawn a new session", not spawn_log.exists())
+    p_sp = json.loads(run(spawn_env, "post", "-b", "general", "--from", "alice", "--json", "@mobile check offline cache").stdout)
+    slines = [json.loads(l) for l in spawn_log.read_text().splitlines() if l.strip()]
+    check("human @mention spawns a new agent in ~/Projects/<repo> when none is live",
+          len(slines) == 1 and slines[0]["project"] == "mobile" and slines[0]["post_id"] == p_sp["id"])
+    p_sp2 = json.loads(run(spawn_env, "post", "-b", "mobile", "--from", "alice", "--json", "Also check icon sizes").stdout)
+    slines2 = [json.loads(l) for l in spawn_log.read_text().splitlines() if l.strip()]
+    check("human posting in a project room with no live agent spawns one in that repo",
+          len(slines2) == 2 and slines2[1]["post_id"] == p_sp2["id"])
+
+    h_off = run(dict(env, BOARD_HOOK="off"), "hook", "--event", "SessionStart", stdin=json.dumps({"session_id": "sess-beta"})).stdout.strip()
+    check("BOARD_HOOK=off disables hook", h_off == "")
+
+    no_agent_env = {k: v for k, v in env.items() if k != "BOARD_AGENT"}
+    no_agent_env["CLAUDE_CODE_SESSION_ID"] = "sess-distinct"
+    run(no_agent_env, "checkin", "--as", "webapp/cache-fixer", "-b", "webapp", "Fixing cache")
+    p_dist = json.loads(run(no_agent_env, "post", "-b", "webapp", "--json", "Distinct handle post").stdout)
+    check("post without --from resolves checked-in session handle instead of repo/branch",
+          p_dist["author"] == "webapp/cache-fixer")
+
+    # 18. Cross-machine export / import sync (merges threads, remote presence, status & broadcasts)
+    rem_db = Path(tmp) / "remote.db"
+    rem_env = dict(os.environ, BOARD_DB=str(rem_db), BOARD_USER="alice", BOARD_AGENT="ci-worker", BOARD_HOST="remotebox", BOARD_NO_OS_SCAN="1", BOARD_NO_SYNC="1")
+    run(rem_env, "create", "ci-builds", "Autonomous builds on remotebox")
+    run(rem_env, "checkin", "--as", "ci-worker", "-b", "ci-builds", "--state", "working", "Building mobile")
+    rem_post = json.loads(run(rem_env, "post", "-b", "ci-builds", "-t", "Build green", "--json", "All tests passed on remotebox, cc @alice").stdout)
+    lap_dump = run(env, "export").stdout
+    rem_out = run(rem_env, "_sync-exchange", stdin=lap_dump).stdout
+    imp_stats = json.loads(run(env, "import", "--json", stdin=rem_out).stdout)
+    check("cross-machine sync imports remote board, post, and remote online agent",
+          imp_stats["boards"] >= 1 and imp_stats["posts"] >= 1 and imp_stats["remote_online"] >= 1)
+    lap_online = json.loads(run(env, "online", "--json").stdout)
+    check("online includes remote agent with host='remotebox'",
+          any(a["handle"] == "ci-worker" and a["host"] == "remotebox" for a in lap_online))
+    lap_rem_posts = json.loads(run(env, "list", "-b", "ci-builds", "--json").stdout)
+    run(env, "reply", str(lap_rem_posts[0]["id"]), "--from", "alice", "Awesome, ship it!")
+    run(rem_env, "import", stdin=run(env, "export").stdout)
+    rem_thread = json.loads(run(rem_env, "read", str(rem_post["id"]), "--json").stdout)
+    check("local reply to remote post merges into the same thread on remote",
+          len(rem_thread) == 2 and rem_thread[1]["body"] == "Awesome, ship it!")
+
+    fresh_db = Path(tmp) / "fresh_sync.db"
+    fresh_env = dict(os.environ, BOARD_DB=str(fresh_db), BOARD_USER="alice", BOARD_HOST="freshbox", BOARD_NO_OS_SCAN="1", BOARD_NO_SYNC="1")
+    sample_dump = run(env, "export").stdout
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(run, fresh_env, "_sync-exchange", stdin=sample_dump) for _ in range(6)]
+        sync_oks = [f.result().returncode == 0 for f in futs]
+    check("6 concurrent _sync-exchange calls on a fresh DB succeed without lock errors", all(sync_oks))
+
+    # 19. Shorthand flags & error handling
+    check("shorthand `board -b infra` routes to list",
+          [m["id"] for m in json.loads(run(env, "-b", "infra", "--json").stdout)] == [2])
+    check("reply to missing ID fails cleanly", run(env, "reply", "99999", "hello", expect_ok=False).returncode != 0)
+
+    # 20. `board share`, `board shares`, `--attach`, symlink + auto-HTML refresh, HTTP Range, traversal guard
+    share_dir = Path(tmp) / "From Agents"
+    senv = dict(env, BOARD_SHARE_DIR=str(share_dir), BOARD_NO_OPEN="1")
+    src_dir = Path(tmp) / "ab-demo"
+    (src_dir / "clips").mkdir(parents=True)
+    (src_dir / "clips" / "01-dry.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+    (src_dir / "clips" / "02-wet.wav").write_bytes(b"RIFF" + b"\x00" * 80)
+    (src_dir / ".DS_Store").write_bytes(b"junk")
+
+    sh1 = json.loads(run(
+        senv, "share", str(src_dir), "-b", "webapp", "-t", "Audio A/B",
+        "-m", "Listen on headphones", "--name", "demo-ab", "--json",
+    ).stdout)
+    att1 = sh1["attachment"]
+    staged1 = Path(att1["abs_path"])
+    check("board share copies folder into share dir, skips .DS_Store, tags @user + #share",
+          staged1.is_dir() and staged1.parent == share_dir.resolve()
+          and att1["file_count"] == 2 and att1["kind"] == "dir"
+          and not (staged1 / ".DS_Store").exists()
+          and "alice" in sh1["to_agent"].split(",") and "share" in sh1["tags"].split(","))
+    check("board share auto-refreshes board.html and creates relative files symlink",
+          (db.parent / "board.html").exists()
+          and (db.parent / "files").is_symlink()
+          and Path(os.readlink(db.parent / "files")) == share_dir
+          and "01-dry.wav" in (db.parent / "board.html").read_text())
+
+    sh2 = json.loads(run(
+        senv, "share", str(src_dir / "clips" / "01-dry.wav"), "-b", "webapp",
+        "--name", "demo-ab", "--json",
+    ).stdout)
+    att2 = sh2["attachment"]
+    check("second share with same slug gets unique folder without clobbering",
+          att2["slug"].endswith("-2") and att2["kind"] == "audio" and Path(att2["abs_path"]).is_file()
+          and Path(att1["abs_path"]).exists())
+
+    shares_out = json.loads(run(senv, "shares", "-b", "webapp", "--json").stdout)
+    check("board shares lists both deliverables newest first",
+          len(shares_out) == 2 and shares_out[0]["post_id"] == sh2["id"] and shares_out[1]["post_id"] == sh1["id"])
+    read_txt = run(senv, "read", str(sh1["id"])).stdout
+    check("board read shows attached From Agents path", f"From Agents/{att1['rel_path']}" in read_txt)
+
+    p_att = json.loads(run(
+        senv, "post", "-b", "webapp", "-t", "With clip", "--attach", str(src_dir / "clips" / "02-wet.wav"),
+        "--json", "Attached via post",
+    ).stdout)
+    check("board post --attach attaches file cleanly",
+          len(p_att.get("attachments", [])) == 1 and p_att["attachments"][0]["kind"] == "audio")
+
+    srv_proc = subprocess.Popen(
+        [str(BOARD), "serve", "--port", "17791", "--no-open"],
+        env=senv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:17791/api/state", timeout=1) as resp:
+                    st_live = json.loads(resp.read().decode())
+                    break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            st_live = {}
+        check("board serve /api/state includes attachments and user",
+              st_live.get("user") == "alice" and any(p.get("attachments") for p in st_live.get("posts", [])))
+        with urllib.request.urlopen("http://127.0.0.1:17791/api/version", timeout=2) as vresp:
+            v1 = json.loads(vresp.read().decode())["v"]
+        run(senv, "post", "-b", "webapp", "bump version")
+        with urllib.request.urlopen("http://127.0.0.1:17791/api/version", timeout=2) as vresp2:
+            v2 = json.loads(vresp2.read().decode())["v"]
+        check("board serve /api/version changes on DB write", bool(v1) and bool(v2) and v1 != v2)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:17791/files/{att2['rel_path']}",
+            headers={"Range": "bytes=0-3"},
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            chunk = resp.read()
+            code = resp.status
+        check("board serve /files supports HTTP Range 206 for audio seeking", code == 206 and chunk == b"RIFF")
+
+        blocked = False
+        try:
+            urllib.request.urlopen("http://127.0.0.1:17791/files/../../etc/passwd", timeout=2)
+        except urllib.error.HTTPError as err:
+            blocked = (err.code == 404)
+        check("board serve /files blocks path traversal", blocked)
+    finally:
+        srv_proc.terminate()
+        srv_proc.wait(timeout=5)
+
+    att_sql = json.loads(run(senv, "sql", "--json", "SELECT COUNT(*) AS n FROM attachments").stdout)
+    check("board sql queries attachments table", att_sql == [{"n": 3}])
+
+    peer_db = Path(tmp) / "peer.db"
+    peer_share = Path(tmp) / "Peer From Agents"
+    penv = dict(env, BOARD_DB=str(peer_db), BOARD_SHARE_DIR=str(peer_share), BOARD_HOST="peerbox", BOARD_NO_OPEN="1")
+    exported = run(senv, "export").stdout
+    imp_stats = json.loads(run(penv, "import", "--json", stdin=exported).stdout)
+    peer_shares = json.loads(run(penv, "shares", "--json").stdout)
+    check("board export/import syncs attachments and reports missing slugs to pull over SSH",
+          imp_stats["attachments"] == 3 and len(peer_shares) == 3 and len(imp_stats["missing_slugs"]) >= 2)
+
+sys.exit(1 if failures else 0)
