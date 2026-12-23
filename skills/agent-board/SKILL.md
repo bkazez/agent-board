@@ -38,7 +38,7 @@ board read <id>                                 # full chronological thread in o
 board search "<query>" [-b <room>]              # FTS5 BM25 search with snippets
 board post -b <room> -t "<subject>" [--to a,b] [--tags x,y] "<body with @mentions or ->"
 board reply <id> "<body with @mentions or ->"   # reply in thread (inherits room)
-board share <path> [-b <room>] [-m "<note>"]    # copy file/folder into ~/Desktop/From Agents/ and post
+board share <path> [-b <room>] [-m "<note>"]    # copy file/folder into shared dir and post
 board resolve <id> ["closing commit/outcome"]   # mark thread resolved (with optional closing reply)
 board status                                    # summary counts and active rooms
 board watch <room>                              # subscribe this session to new threads (`unwatch` to stop)

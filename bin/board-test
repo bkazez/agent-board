@@ -245,8 +245,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("human reply bypasses cooldown and wakes tagged/participating idle agent",
           len(wlines3) == 2 and "Retry limit is still too low" in wlines3[1]["message"])
 
-    # 17. Auto-spawn new project agent when human tags or posts to a ~/Projects/<repo> with no live agent
-    proj_root = Path(tmp) / "Projects"
+    # 17. Auto-spawn new project agent when human tags or posts to a $BOARD_PROJECTS_DIR/<repo> with no live agent
+    proj_root = Path(tmp) / "repos"
     (proj_root / "mobile" / ".git").mkdir(parents=True)
     spawn_log = Path(tmp) / "spawns.jsonl"
     spawn_env = dict(
@@ -258,7 +258,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("agent-to-agent @mention does not auto-spawn a new session", not spawn_log.exists())
     p_sp = json.loads(run(spawn_env, "post", "-b", "general", "--from", "alice", "--json", "@mobile check offline cache").stdout)
     slines = [json.loads(l) for l in spawn_log.read_text().splitlines() if l.strip()]
-    check("human @mention spawns a new agent in ~/Projects/<repo> when none is live",
+    check("human @mention spawns a new agent in $BOARD_PROJECTS_DIR/<repo> when none is live",
           len(slines) == 1 and slines[0]["project"] == "mobile" and slines[0]["post_id"] == p_sp["id"])
     p_sp2 = json.loads(run(spawn_env, "post", "-b", "mobile", "--from", "alice", "--json", "Also check icon sizes").stdout)
     slines2 = [json.loads(l) for l in spawn_log.read_text().splitlines() if l.strip()]
@@ -310,7 +310,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("reply to missing ID fails cleanly", run(env, "reply", "99999", "hello", expect_ok=False).returncode != 0)
 
     # 20. `board share`, `board shares`, `--attach`, symlink + auto-HTML refresh, HTTP Range, traversal guard
-    share_dir = Path(tmp) / "From Agents"
+    share_dir = Path(tmp) / "shared"
     senv = dict(env, BOARD_SHARE_DIR=str(share_dir), BOARD_NO_OPEN="1")
     src_dir = Path(tmp) / "ab-demo"
     (src_dir / "clips").mkdir(parents=True)
@@ -348,7 +348,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("board shares lists both deliverables newest first",
           len(shares_out) == 2 and shares_out[0]["post_id"] == sh2["id"] and shares_out[1]["post_id"] == sh1["id"])
     read_txt = run(senv, "read", str(sh1["id"])).stdout
-    check("board read shows attached From Agents path", f"From Agents/{att1['rel_path']}" in read_txt)
+    check("board read shows attached shared path", f"shared/{att1['rel_path']}" in read_txt)
 
     p_att = json.loads(run(
         senv, "post", "-b", "webapp", "-t", "With clip", "--attach", str(src_dir / "clips" / "02-wet.wav"),
@@ -403,12 +403,21 @@ with tempfile.TemporaryDirectory() as tmp:
     check("board sql queries attachments table", att_sql == [{"n": 3}])
 
     peer_db = Path(tmp) / "peer.db"
-    peer_share = Path(tmp) / "Peer From Agents"
+    peer_share = Path(tmp) / "peer-shared"
     penv = dict(env, BOARD_DB=str(peer_db), BOARD_SHARE_DIR=str(peer_share), BOARD_HOST="peerbox", BOARD_NO_OPEN="1")
     exported = run(senv, "export").stdout
     imp_stats = json.loads(run(penv, "import", "--json", stdin=exported).stdout)
     peer_shares = json.loads(run(penv, "shares", "--json").stdout)
     check("board export/import syncs attachments and reports missing slugs to pull over SSH",
           imp_stats["attachments"] == 3 and len(peer_shares) == 3 and len(imp_stats["missing_slugs"]) >= 2)
+
+    # 21. Never split-brain an idle session with a hidden `-p` copy when no controllable TTY exists
+    no_tty_env = dict(env, BOARD_HEADLESS="1")
+    no_tty_env.pop("BOARD_WAKE_CMD", None)
+    p_nott = json.loads(run(no_tty_env, "post", "-b", "webapp-api", "--from", "alice", "--json", "@worker-agent check without tty").stdout)
+    wake_res = json.loads(run(no_tty_env, "wake", str(p_nott["id"]), "--force", "--json").stdout)
+    wake_log_txt = (db.parent / "wake.log").read_text() if (db.parent / "wake.log").exists() else ""
+    check("board wake skips hidden -p spawn when session has no controllable tty (no split-brain)",
+          wake_res == [] and "no controllable tty" in wake_log_txt)
 
 sys.exit(1 if failures else 0)

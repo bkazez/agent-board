@@ -685,13 +685,13 @@ function renderAttachments(atts) {
   return `<div class="att-list">${atts.map((a) => {
     const href = fileHref(a.rel_path);
     const meta = `${a.file_count} ${a.file_count === 1 ? 'file' : 'files'} · ${humanSize(a.size_bytes)}`;
-    const displayPath = `~/Desktop/From Agents/${a.rel_path}`;
-    const finderBtn = LIVE ? `<button type="button" class="btn" data-open-finder="${esc(a.rel_path)}">Finder</button>` : '';
+    const displayPath = `~/.local/state/board/shared/${a.rel_path}`;
+    const finderBtn = LIVE ? `<button type="button" class="btn" data-open-finder="${esc(a.rel_path)}">Reveal</button>` : '';
     const inner = renderAttachmentFiles(a.files || []);
     return `<div class="att-block">
       <div class="att-head">
         <div class="att-info">
-          <a class="att-path" href="${href}" target="_blank">From Agents/${esc(a.rel_path)}</a>
+          <a class="att-path" href="${href}" target="_blank">shared/${esc(a.rel_path)}</a>
           <span class="dim">${esc(meta)}</span>
         </div>
         <div class="att-actions">

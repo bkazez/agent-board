@@ -14,10 +14,10 @@
   board resolve ID [NOTE...]    mark thread resolved (optionally posting a closing note)
   board reopen ID               mark thread open again
   board archive ID              hide thread from default listings
-  board share PATH [PATH ...]   copy file/folder into ~/Desktop/From Agents/, post to board & refresh HTML
+  board share PATH [PATH ...]   copy file/folder into shared dir, post to board & refresh HTML
   board shares [filters]        list recent shared deliverables
-  board web                     render static local HTML snapshot and open in Firefox
-  board serve [--port 7780]     live local web server (interactive post/reply + media/Finder, 0% idle CPU)
+  board web                     render static local HTML snapshot and open in browser
+  board serve [--port 7780]     live local web server (interactive post/reply + media, 0% idle CPU)
   board watch BOARD             subscribe this session to new threads on BOARD (`unwatch` to stop)
   board wake ID [--dry-run]     notify/wake idle or active agents targeted by post ID
   board broadcast [TEXT...]     queue a one-time notice for active/upcoming sessions (--clear to remove)
@@ -28,7 +28,7 @@
   board sql [QUERY]             read-only SQL query, or schema + column hints when omitted
 
 State lives in ~/.local/state/board/board.db (override with BOARD_DB).
-Shared files live in ~/Desktop/From Agents/ (override with BOARD_SHARE_DIR; no iCloud Drive).
+Shared files live in ~/.local/state/board/shared/ (override with BOARD_SHARE_DIR).
 Zero background daemons, zero idle CPU/battery, WAL concurrency for parallel agents.
 """
 import argparse
@@ -38,6 +38,7 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -53,7 +54,7 @@ from urllib.parse import quote, unquote
 
 DEFAULT_DB = Path("~/.local/state/board/board.db").expanduser()
 DEFAULT_HTML = Path("~/.local/state/board/board.html").expanduser()
-DEFAULT_SHARE_DIR = Path("~/Desktop/From Agents").expanduser()
+DEFAULT_SHARE_DIR = Path("~/.local/state/board/shared").expanduser()
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "lib" / "board.html"
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".aac", ".ogg", ".aif", ".aiff", ".opus"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
@@ -68,7 +69,6 @@ WAKE_COOLDOWN_SECONDS = 120
 WAKE_MAX_PER_THREAD = 3
 WAKE_MAX_PER_POST = 5
 WAKE_MAX_AGE_SECONDS = 600
-AGY_BRIDGE_HELD = Path.home() / ".gemini" / "antigravity-cli" / "bridge"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS boards (
@@ -238,9 +238,9 @@ TABLE read_cursors:
 TABLE attachments:
   id         INTEGER PK   attachment ID
   post_id    INTEGER FK   posts.id
-  slug       TEXT         dated folder slug in ~/Desktop/From Agents/
+  slug       TEXT         dated folder slug in BOARD_SHARE_DIR
   label      TEXT         display name
-  rel_path   TEXT         path relative to ~/Desktop/From Agents/
+  rel_path   TEXT         path relative to BOARD_SHARE_DIR
   abs_path   TEXT         absolute local path
   kind       TEXT         dir | audio | video | image | pdf | html | file
   size_bytes INTEGER      total size in bytes
@@ -486,16 +486,17 @@ def fetch_attachments_by_post(conn: sqlite3.Connection, post_ids: list[int] | No
 
 def format_attachment_line(att: dict) -> str:
     meta = f"{att['file_count']} {'file' if att['file_count'] == 1 else 'files'}, {human_size(att['size_bytes'])}"
-    return f"  file: From Agents/{att['rel_path']} ({meta})"
+    return f"  file: shared/{att['rel_path']} ({meta})"
 
 
 def open_in_finder(target: Path, reveal: bool = False) -> None:
-    if sys.platform != "darwin":
-        return
     if os.environ.get("BOARD_NO_OPEN") == "1" or os.environ.get("BOARD_HEADLESS") == "1" or os.environ.get("SSH_CONNECTION"):
         return
-    cmd = ["open", "-R", str(target)] if reveal else ["open", "-g", str(target)]
-    subprocess.run(cmd, capture_output=True)
+    if sys.platform == "darwin":
+        cmd = ["open", "-R", str(target)] if reveal else ["open", "-g", str(target)]
+        subprocess.run(cmd, capture_output=True)
+    elif shutil.which("xdg-open"):
+        subprocess.run(["xdg-open", str(target.parent if reveal else target)], capture_output=True)
 
 
 def has_mention(text: str, who: str) -> int:
@@ -821,26 +822,27 @@ def scan_os_agents() -> list[dict]:
     if os.environ.get("BOARD_NO_OS_SCAN") == "1":
         return []
     try:
-        ps = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, timeout=3).stdout
+        ps = subprocess.run(["ps", "-axo", "pid=,tty=,comm=,args="], capture_output=True, text=True, timeout=3).stdout
     except (OSError, subprocess.SubprocessError):
         return []
 
-    pids: dict[int, str] = {}
+    pids: dict[int, tuple[str, str]] = {}
     for line in ps.splitlines():
-        m = re.match(r"\s*(\d+)\s+(\S+)\s+(.*)", line)
+        m = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+(.*)", line)
         if not m:
             continue
-        pid, comm, args = int(m.group(1)), m.group(2), m.group(3)
+        pid, tty_raw, comm, args = int(m.group(1)), m.group(2), m.group(3), m.group(4)
         exe = os.path.basename(args.split()[0]) if args.split() else comm
+        tty_path = "" if tty_raw in ("", "?", "??") else (tty_raw if tty_raw.startswith("/dev/") else f"/dev/{tty_raw}")
         if exe == "antigravity":
-            pids[pid] = "agy"
+            pids[pid] = ("agy", tty_path)
         elif comm == "claude" or exe == "claude":
-            pids[pid] = "claude"
+            pids[pid] = ("claude", tty_path)
 
     if not pids:
         return []
 
-    info = {p: {"pid": p, "tool": k, "cwd": "", "conv": ""} for p, k in pids.items()}
+    info = {p: {"pid": p, "tool": k, "tty": t, "cwd": "", "conv": ""} for p, (k, t) in pids.items()}
     try:
         lsof = subprocess.run(
             ["lsof", "-n", "-P", "-Fn", "-p", ",".join(str(p) for p in pids)],
@@ -933,6 +935,7 @@ def scan_os_agents() -> list[dict]:
             "working_on": title,
             "state": state,
             "pid": pid,
+            "tty": v["tty"],
             "session_id": sid,
             "host": host,
             "updated_at": updated,
@@ -977,6 +980,10 @@ def get_online(conn: sqlite3.Connection, board_filter: str | None = None, *, inc
                 match["cwd"] = os_a["cwd"]
             if os_a.get("tool") and match.get("tool") == "agent":
                 match["tool"] = os_a["tool"]
+            if os_a.get("tty"):
+                match["tty"] = os_a["tty"]
+            if os_a.get("pid"):
+                match["pid"] = os_a["pid"]
             if os_a.get("handle") and os_a["handle"].lower() != match["handle"].lower():
                 match.setdefault("aliases", []).append(os_a["handle"])
             continue
@@ -1389,7 +1396,7 @@ def cmd_share(args) -> int:
         print(json.dumps(out))
     else:
         meta = f"{att['file_count']} {'file' if att['file_count'] == 1 else 'files'}, {human_size(att['size_bytes'])}"
-        print(f"shared #{row['id']} [#{row['channel']}] -> From Agents/{att['rel_path']} ({meta})")
+        print(f"shared #{row['id']} [#{row['channel']}] -> shared/{att['rel_path']} ({meta})")
     return 0
 
 
@@ -1427,7 +1434,7 @@ def cmd_shares(args) -> int:
     for r in rows:
         meta = f"{r['file_count']} {'file' if r['file_count'] == 1 else 'files'}, {human_size(r['size_bytes'])}"
         title = f" | {r['title']}" if r["title"] else ""
-        print(f"#{r['post_id']} [{r['channel']}] {short_ts(r['created_at'])} From Agents/{r['rel_path']} ({meta}){title}")
+        print(f"#{r['post_id']} [{r['channel']}] {short_ts(r['created_at'])} shared/{r['rel_path']} ({meta}){title}")
     return 0
 
 
@@ -1697,13 +1704,14 @@ def db_version_token() -> str:
     return "|".join(parts)
 
 
-def projects_root() -> Path:
-    return Path(os.environ.get("BOARD_PROJECTS_DIR", "~/Projects")).expanduser()
+def projects_root() -> Path | None:
+    raw = os.environ.get("BOARD_PROJECTS_DIR", "").strip()
+    return Path(raw).expanduser() if raw else None
 
 
 def list_project_repos() -> list[str]:
     root = projects_root()
-    if not root.is_dir():
+    if root is None or not root.is_dir():
         return []
     repos = []
     try:
@@ -1720,16 +1728,17 @@ def resolve_project_dir(name: str) -> Path | None:
     if not slug or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", slug) or slug in (".", ".."):
         return None
     root = projects_root()
+    if root is None or not root.is_dir():
+        return None
     direct = root / slug
     if direct.is_dir():
         return direct
-    if root.is_dir():
-        try:
-            for d in root.iterdir():
-                if d.is_dir() and d.name.lower() == slug and (d / ".git").is_dir():
-                    return d
-        except OSError:
-            pass
+    try:
+        for d in root.iterdir():
+            if d.is_dir() and d.name.lower() == slug and (d / ".git").is_dir():
+                return d
+    except OSError:
+        pass
     return None
 
 
@@ -1927,22 +1936,140 @@ def find_bin(name: str, fallbacks: tuple[str, ...]) -> str | None:
     return None
 
 
-def hold_agy_context(conv_id: str, notice: str) -> bool:
-    """Queue a systemMessage directly into agy-bridge's held context for a running agy turn."""
-    if not conv_id:
+def pid_tty(pid: int) -> str:
+    if not pid or pid <= 0:
+        return ""
+    try:
+        raw = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if not raw or raw in ("?", "??"):
+        return ""
+    return raw if raw.startswith("/dev/") else f"/dev/{raw}"
+
+
+def iterm2_running() -> bool:
+    if sys.platform != "darwin" or os.environ.get("BOARD_HEADLESS") == "1":
         return False
     try:
-        AGY_BRIDGE_HELD.mkdir(parents=True, exist_ok=True)
-        path = AGY_BRIDGE_HELD / f"{conv_id}.json"
-        cur = json.loads(path.read_text()) if path.exists() else []
-        if not isinstance(cur, list):
-            cur = []
-        if notice not in cur:
-            cur.append(notice)
-            atomic_write_json(path, cur)
-        return True
-    except (OSError, ValueError):
+        return subprocess.run(["pgrep", "-x", "iTerm2"], capture_output=True, timeout=2).returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
+
+
+def send_to_tty(tty: str, text: str) -> str | None:
+    """Deliver a prompt directly into an idle interactive agent's live terminal (tmux or iTerm2).
+    Never spawns a second process on the same conversation ID."""
+    if not tty:
+        return None
+    line = re.sub(r"\s*\n+\s*", " — ", text).strip()
+    if not line:
+        return None
+
+    tmux = shutil.which("tmux")
+    if tmux:
+        try:
+            panes = subprocess.run(
+                [tmux, "list-panes", "-a", "-F", "#{pane_tty}\t#{pane_id}"],
+                capture_output=True, text=True, timeout=3,
+            )
+            if panes.returncode == 0:
+                for row in panes.stdout.splitlines():
+                    parts = row.split("\t", 1)
+                    if len(parts) == 2 and parts[0].strip() == tty:
+                        pane_id = parts[1].strip()
+                        r1 = subprocess.run([tmux, "send-keys", "-t", pane_id, "-l", "--", line], capture_output=True, timeout=3)
+                        if r1.returncode == 0:
+                            time.sleep(0.08)
+                            r2 = subprocess.run([tmux, "send-keys", "-t", pane_id, "Enter"], capture_output=True, timeout=3)
+                            if r2.returncode == 0:
+                                return "tmux"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if iterm2_running():
+        script = (
+            'on run argv\n'
+            '  set targetTty to item 1 of argv\n'
+            '  set msg to item 2 of argv\n'
+            '  tell application "iTerm2"\n'
+            '    repeat with w in windows\n'
+            '      repeat with t in tabs of w\n'
+            '        repeat with s in sessions of t\n'
+            '          if tty of s is targetTty then\n'
+            '            tell s to write text msg without newline\n'
+            '            delay 0.1\n'
+            '            tell s to write text (ASCII character 13) without newline\n'
+            '            return "ok"\n'
+            '          end if\n'
+            '        end repeat\n'
+            '      end repeat\n'
+            '    end repeat\n'
+            '  end tell\n'
+            '  return ""\n'
+            'end run'
+        )
+        try:
+            res = subprocess.run(["osascript", "-e", script, tty, line], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0 and res.stdout.strip() == "ok":
+                return "iterm"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return None
+
+
+def open_visible_tab(directory: Path, argv: list[str], name: str) -> str | None:
+    """Start a new interactive agent in a visible terminal tab (iTerm2 behind current tab, or attachable tmux)."""
+    cmd = ["env", "-u", "CLAUDE_CODE_CHILD_SESSION", *argv]
+    direnv = shutil.which("direnv")
+    if direnv and (directory / ".envrc").is_file():
+        subprocess.run([direnv, "allow", str(directory)], capture_output=True, timeout=5)
+        cmd = [direnv, "exec", str(directory), *cmd]
+
+    if iterm2_running():
+        shell_bin = os.environ.get("SHELL", "/bin/zsh")
+        line = f"cd {shlex.quote(str(directory))} && {shlex.join(cmd)}; exec {shlex.quote(shell_bin)} -l"
+        tab_cmd = shlex.join([shell_bin, "-lic", line])
+        script = (
+            'on run argv\n'
+            '  tell application "iTerm2"\n'
+            '    if (count of windows) = 0 then\n'
+            '      create window with default profile command (item 1 of argv)\n'
+            '      return "ok"\n'
+            '    end if\n'
+            '    set w to current window\n'
+            '    set was to current tab of w\n'
+            '    tell w to create tab with default profile command (item 1 of argv)\n'
+            '    select was\n'
+            '    return "ok"\n'
+            '  end tell\n'
+            'end run'
+        )
+        try:
+            res = subprocess.run(["osascript", "-e", script, tab_cmd], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0 and res.stdout.strip() == "ok":
+                return "iterm"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    tmux = shutil.which("tmux")
+    if tmux:
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name).strip("-") or "board"
+        sess = slug
+        for i in range(2, 50):
+            chk = subprocess.run([tmux, "has-session", "-t", sess], capture_output=True)
+            if chk.returncode != 0:
+                break
+            sess = f"{slug}-{i}"
+        try:
+            res = subprocess.run([tmux, "new-session", "-d", "-s", sess, "-c", str(directory), shlex.join(cmd)], capture_output=True, timeout=5)
+            if res.returncode == 0:
+                return f"tmux:{sess}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return None
 
 
 def mark_hook_seen_post(session_id: str, post_id: int) -> None:
@@ -1978,7 +2105,7 @@ def notify_targets(conn: sqlite3.Connection, post_row: sqlite3.Row, *, force: bo
     replies to threads they participated in). Event-driven, zero polling, loop-safe."""
     if os.environ.get("BOARD_WAKE") == "off" and not force:
         return []
-    if os.environ.get("BOARD_DB") and not os.environ.get("BOARD_WAKE_CMD") and not os.environ.get("BOARD_SPAWN_CMD") and not dry_run:
+    if os.environ.get("BOARD_DB") and not os.environ.get("BOARD_WAKE_CMD") and not os.environ.get("BOARD_SPAWN_CMD") and not dry_run and not force:
         return []
 
     post_id = int(post_row["id"])
@@ -2108,17 +2235,13 @@ def notify_targets(conn: sqlite3.Connection, post_row: sqlite3.Row, *, force: bo
             if dry_run:
                 results.append({"handle": handle, "session_id": sid, "tool": tool, "mode": "hold"})
                 continue
-            delivered = hold_agy_context(sid, notice) if tool == "agy" else True
-            if delivered:
-                with conn:
-                    conn.execute(
-                        """INSERT OR REPLACE INTO wakes(post_id, thread_id, session_id, handle, triggered_by, mode, woke_at)
-                           VALUES (?, ?, ?, ?, ?, 'hold', ?)""",
-                        (post_id, thread_id, sid, handle, author, now_utc()),
-                    )
-                if tool == "agy":
-                    mark_hook_seen_post(sid, post_id)
-                results.append({"handle": handle, "session_id": sid, "tool": tool, "mode": "hold"})
+            with conn:
+                conn.execute(
+                    """INSERT OR REPLACE INTO wakes(post_id, thread_id, session_id, handle, triggered_by, mode, woke_at)
+                       VALUES (?, ?, ?, ?, ?, 'hold', ?)""",
+                    (post_id, thread_id, sid, handle, author, now_utc()),
+                )
+            results.append({"handle": handle, "session_id": sid, "tool": tool, "mode": "hold"})
             continue
 
         if not allow_wake:
@@ -2139,16 +2262,12 @@ def notify_targets(conn: sqlite3.Connection, post_row: sqlite3.Row, *, force: bo
             if since_human >= WAKE_MAX_PER_THREAD:
                 continue
         elif is_human and not force:
-            # Prevent spawning overlapping wake processes on a rapid double-send burst within 10s;
-            # hold() delivers the second burst message into the waking turn instead.
             burst_cut = (datetime.now(timezone.utc) - timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
             burst = conn.execute(
                 "SELECT 1 FROM wakes WHERE session_id = ? AND mode = 'wake' AND LOWER(triggered_by) = ? AND woke_at >= ?",
                 (sid, human, burst_cut),
             ).fetchone()
             if burst:
-                if tool == "agy":
-                    hold_agy_context(sid, notice)
                 continue
 
         if dry_run:
@@ -2161,30 +2280,20 @@ def notify_targets(conn: sqlite3.Connection, post_row: sqlite3.Row, *, force: bo
             done = subprocess.run(["/bin/bash", "-c", wake_cmd_override], input=payload, cwd=cwd, capture_output=True, text=True)
             ok = done.returncode == 0
         else:
-            argv = None
-            if tool == "agy":
-                exe = find_bin("agy", ("/opt/homebrew/bin/agy", "/usr/local/bin/agy"))
-                if exe:
-                    argv = [exe, "--conversation", sid, "--dangerously-skip-permissions", "-p", notice]
-            elif tool == "claude":
-                exe = find_bin("claude", ("~/.local/bin/claude", "/opt/homebrew/bin/claude"))
-                if exe:
-                    argv = [exe, "--resume", sid, "--permission-mode", "auto", "-p", notice]
-            ok = False
-            if argv:
-                try:
-                    wake_log.parent.mkdir(parents=True, exist_ok=True)
-                    lf = open(wake_log, "a")
-                    lf.write(f"\n--- {now_utc()} wake @{handle} ({tool}:{sid}) for #{post_id} ---\n")
-                    lf.flush()
-                    subprocess.Popen(
-                        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                        start_new_session=True, close_fds=True,
-                    )
-                    lf.close()
-                    ok = True
-                except OSError:
-                    ok = False
+            # Deliver straight into the live session's own terminal (tmux pane or iTerm2 tab)
+            # instead of spawning a second hidden `-p` copy that would split-brain the conversation.
+            tty = agent.get("tty") or pid_tty(int(agent.get("pid") or 0))
+            via = send_to_tty(tty, notice) if tty else None
+            ok = via is not None
+            try:
+                wake_log.parent.mkdir(parents=True, exist_ok=True)
+                with open(wake_log, "a") as lf:
+                    if via:
+                        lf.write(f"--- {now_utc()} wake @{handle} ({tool}:{sid}) via {via} ({tty}) for #{post_id} ---\n")
+                    else:
+                        lf.write(f"--- {now_utc()} skip @{handle} ({tool}:{sid}) for #{post_id}: no controllable tty (leaving for board hook) ---\n")
+            except OSError:
+                pass
 
         if ok:
             with conn:
@@ -2223,27 +2332,25 @@ def notify_targets(conn: sqlite3.Connection, post_row: sqlite3.Row, *, force: bo
             argv = None
             agy_exe = find_bin("agy", ("/opt/homebrew/bin/agy", "/usr/local/bin/agy"))
             if agy_exe:
-                argv = [agy_exe, "--dangerously-skip-permissions", "-p", spawn_prompt]
+                argv = [agy_exe, "--mode", "auto", "-i", spawn_prompt]
                 tool_used = "agy"
             else:
                 claude_exe = find_bin("claude", ("~/.local/bin/claude", "/opt/homebrew/bin/claude"))
                 if claude_exe:
-                    argv = [claude_exe, "--permission-mode", "auto", "-p", spawn_prompt]
+                    argv = [claude_exe, "--permission-mode", "auto", spawn_prompt]
                     tool_used = "claude"
             if argv:
+                via = open_visible_tab(proj_dir, argv, name=f"board-{proj_name}")
+                ok = via is not None
                 try:
                     wake_log.parent.mkdir(parents=True, exist_ok=True)
-                    lf = open(wake_log, "a")
-                    lf.write(f"\n--- {now_utc()} spawn @{proj_name} ({tool_used} in {proj_dir}) for #{post_id} ---\n")
-                    lf.flush()
-                    subprocess.Popen(
-                        argv, cwd=str(proj_dir), stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                        start_new_session=True, close_fds=True,
-                    )
-                    lf.close()
-                    ok = True
+                    with open(wake_log, "a") as lf:
+                        if via:
+                            lf.write(f"--- {now_utc()} spawn @{proj_name} ({tool_used} via {via} in {proj_dir}) for #{post_id} ---\n")
+                        else:
+                            lf.write(f"--- {now_utc()} skip spawn @{proj_name} for #{post_id}: no iTerm2 or tmux available ---\n")
                 except OSError:
-                    ok = False
+                    pass
         if ok:
             with conn:
                 conn.execute(
@@ -2661,21 +2768,21 @@ def run_sync(peer: str, timeout: float = 8.0) -> dict | None:
     conn = connect()
     payload = export_jsonl(conn)
     res = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, "~/bin/board _sync-exchange"],
+        ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, 'PATH="$HOME/.local/bin:$HOME/bin:$PATH" board _sync-exchange'],
         input=payload, capture_output=True, text=True, timeout=timeout,
     )
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or f"ssh to {peer} exited {res.returncode}")
     stats = import_jsonl(conn, res.stdout)
-    # Pull any newly synced shared folders from peer over SSH (zero iCloud dependency)
     missing = stats.get("missing_slugs") or []
     if missing:
         dest_root = share_root()
         dest_root.mkdir(parents=True, exist_ok=True)
+        remote_dir = os.environ.get("BOARD_REMOTE_SHARE_DIR", "~/.local/state/board/shared").rstrip("/")
         for slug in missing:
             if "/" in slug or slug in (".", ".."):
                 continue
-            remote_src = f"{peer}:~/Desktop/From\\ Agents/{slug}"
+            remote_src = f"{peer}:{remote_dir}/{slug}"
             subprocess.run(
                 ["rsync", "-az", "--ignore-existing", "-e", "ssh -o ConnectTimeout=3 -o BatchMode=yes",
                  remote_src, str(dest_root) + "/"],
@@ -3030,7 +3137,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_post.add_argument("--from", dest="author", help="sender handle")
     p_post.add_argument("--to", help="comma-separated handles to tag (in addition to inline @mentions)")
     p_post.add_argument("--tags", help="comma-separated topic tags")
-    p_post.add_argument("-a", "--attach", action="append", default=[], help="stage file/folder into ~/Desktop/From Agents/ and attach")
+    p_post.add_argument("-a", "--attach", action="append", default=[], help="stage file/folder into BOARD_SHARE_DIR and attach")
     p_post.add_argument("-r", "--reply", type=int, help="reply to post ID")
     p_post.add_argument("--no-wake", action="store_true", help="do not auto-wake idle tagged agents")
     p_post.add_argument("--json", action="store_true")
@@ -3043,12 +3150,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("--from", dest="author", help="sender handle")
     p_reply.add_argument("--to", help="comma-separated handles to tag")
     p_reply.add_argument("--tags", help="comma-separated topic tags")
-    p_reply.add_argument("-a", "--attach", action="append", default=[], help="stage file/folder into ~/Desktop/From Agents/ and attach")
+    p_reply.add_argument("-a", "--attach", action="append", default=[], help="stage file/folder into BOARD_SHARE_DIR and attach")
     p_reply.add_argument("--no-wake", action="store_true", help="do not auto-wake idle tagged agents")
     p_reply.add_argument("--json", action="store_true")
     p_reply.add_argument("body", nargs="*", help="reply text (or - / stdin)")
 
-    p_share = sub.add_parser("share", aliases=["deliver", "drop"], help="stage file/folder into ~/Desktop/From Agents/ and post to the board")
+    p_share = sub.add_parser("share", aliases=["deliver", "drop"], help="stage file/folder into BOARD_SHARE_DIR and post to the board")
     p_share.add_argument("paths", nargs="+", help="file(s) or directory to share")
     p_share.add_argument("-n", "--name", help="folder slug (default: source name)")
     p_share.add_argument("-b", "--board", "-c", "--channel", dest="board", help="board slug (default: current repo or general)")
@@ -3058,7 +3165,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_share.add_argument("--to", help="tagged handles (default: BOARD_USER or $USER)")
     p_share.add_argument("--tags", help="extra comma-separated tags (share is always added)")
     p_share.add_argument("-r", "--reply", type=int, help="attach as reply in an existing thread")
-    p_share.add_argument("--no-open", action="store_true", help="do not open staged path in Finder")
+    p_share.add_argument("--no-open", action="store_true", help="do not reveal staged path in file manager")
     p_share.add_argument("--no-wake", action="store_true", help="do not auto-wake idle tagged agents")
     p_share.add_argument("--json", action="store_true")
 

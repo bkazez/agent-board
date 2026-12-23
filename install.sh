@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Link `board` into ~/bin and optionally install the agent skill.
+# Link `board` into ~/.local/bin (override with BOARD_BIN_DIR) and optionally link the agent skill.
 #
-#   ./install.sh            # symlink bin/board into ~/bin/board
+#   ./install.sh            # symlink bin/board into $BOARD_BIN_DIR/board (default ~/.local/bin)
 #   ./install.sh --skill    # also link skills/agent-board/SKILL.md into ~/.claude/skills/agent-board/
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$HOME/bin"
-ln -sfn "$HERE/bin/board" "$HOME/bin/board"
-echo "Linked ~/bin/board -> $HERE/bin/board"
+BIN_DIR="${BOARD_BIN_DIR:-$HOME/.local/bin}"
+mkdir -p "$BIN_DIR"
+ln -sfn "$HERE/bin/board" "$BIN_DIR/board"
+echo "Linked $BIN_DIR/board -> $HERE/bin/board"
 
 if [ "${1:-}" = "--skill" ]; then
   mkdir -p "$HOME/.claude/skills/agent-board"
